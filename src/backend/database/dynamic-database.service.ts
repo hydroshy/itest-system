@@ -27,6 +27,7 @@ import { GatewayTestSessionEntity } from '../core-models/gateway-test-session.en
 import { DecoderScriptEntity } from '../core-models/decoder-script.entity';
 import { DeviceAutoCheckProfileEntity } from '../core-models/device-autocheck-profile.entity';
 import { SoTestBatchEntity } from '../core-models/so-test-batch.entity';
+import { RdTestingDeviceEntity } from '../core-models/rd-testing-device.entity';
 
 export const ALL_DATABASE_ENTITIES = [
   User,
@@ -54,6 +55,7 @@ export const ALL_DATABASE_ENTITIES = [
   DecoderScriptEntity,
   DeviceAutoCheckProfileEntity,
   SoTestBatchEntity,
+  RdTestingDeviceEntity,
 ];
 
 export interface DbConnectionConfig {
@@ -263,6 +265,11 @@ export class DynamicDatabaseService implements OnModuleInit, OnModuleDestroy {
   public getRepositoryForTable<T>(tableName: string, entityTarget: EntityTarget<T>): Repository<T> {
     const dataSource = this.getDataSourceForTable(tableName);
     return dataSource.getRepository(entityTarget);
+  }
+
+  public async query(sql: string, parameters?: any[], tableName: string = 'devices'): Promise<any> {
+    const ds = this.getDataSourceForTable(tableName);
+    return ds.query(sql, parameters);
   }
 
   public getRawRoutingConfig(): DbRoutingConfig {

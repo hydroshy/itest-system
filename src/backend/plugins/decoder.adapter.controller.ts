@@ -84,6 +84,23 @@ export interface DecodeByProductDto {
   variables?: Record<string, any>;
 }
 
+export interface TroubleshootDecoderDto {
+  packetId?: string;
+  payload?: string | number[];
+  fPort?: number;
+  devEui?: string;
+  deviceId?: string;
+  itemCode?: string;
+  fwCode?: string;
+  fwVersion?: string;
+  sku?: string;
+  longFw?: string;
+  scriptId?: string;
+  script?: string;
+  inputFormat?: 'hex' | 'base64' | 'bytes';
+  updatePacket?: boolean;
+}
+
 @Controller()
 export class DecoderAdapterController {
   private readonly logger = new Logger(DecoderAdapterController.name);
@@ -1060,6 +1077,298 @@ function Decode(fPort, bytes) {
         HttpStatus.INTERNAL_SERVER_ERROR,
       );
     }
+  }
+
+  // =========================================================================
+  // DECODER TROUBLESHOOTING ENGINE
+  // =========================================================================
+
+  /**
+   * POST /api/plugins/decoder/troubleshoot
+   * Comprehensive decoding troubleshooting pipeline:
+   * 1. Inspects raw packet / hex / base64 bytes
+   * 2. Auto-resolves device context (R&D testing device or deployed device)
+   * 3. Tests decoder candidate matching tiers
+   * 4. Executes sandbox with step-by-step diagnostic trace & logs
+   * 5. Provides actionable recommendations on failures
+   * 6. Optionally persists recovered decoded payload to packet record
+   */
+  @Post([
+    'api/plugins/decoder/troubleshoot',
+    'api/v1/plugins/decoder/troubleshoot',
+    'api/plugins/decode/troubleshoot',
+    'api/v1/plugins/decode/troubleshoot',
+  ])
+  async troubleshootDecoder(@Body() dto: TroubleshootDecoderDto) {
+    const startTime = Date.now();
+    const steps: Record<string, any> = {};
+    const recommendations: string[] = [];
+    let packetRecord: any = null;
+    let effectivePayload = dto.payload;
+    let effectiveFPort = dto.fPort;
+    let effectiveDevEui = dto.devEui;
+    let effectiveItemCode = dto.itemCode;
+    let effectiveFwCode = dto.fwCode;
+    let effectiveFwVersion = dto.fwVersion;
+
+    // Step 1: Packet Resolution if packetId provided
+    if (dto.packetId) {
+      try {
+        const ds = this.databaseService.getDataSourceForTable('device_packets');
+        const rows = await ds.query(
+          `SELECT id, device_id as "deviceId", dev_eui as "devEui", f_port as "fPort", f_cnt as "fCnt",
+                  raw_payload as "rawPayload", decoded_payload as "decodedPayload", rssi, snr, frequency, created_at as "createdAt"
+           FROM system_schema.device_packets WHERE id = $1`,
+          [dto.packetId],
+        );
+        if (rows && rows.length > 0) {
+          packetRecord = rows[0];
+          effectivePayload = effectivePayload ?? packetRecord.rawPayload;
+          effectiveFPort = effectiveFPort !== undefined ? effectiveFPort : packetRecord.fPort;
+          effectiveDevEui = effectiveDevEui ?? packetRecord.devEui;
+          steps.packetResolution = {
+            found: true,
+            packetId: dto.packetId,
+            storedFPort: packetRecord.fPort,
+            storedDevEui: packetRecord.devEui,
+            hasStoredDecodedPayload: Boolean(packetRecord.decodedPayload && Object.keys(packetRecord.decodedPayload).length > 0),
+          };
+        } else {
+          steps.packetResolution = { found: false, packetId: dto.packetId, message: 'Packet record not found in system_schema.device_packets' };
+          recommendations.push(`Packet ID '${dto.packetId}' was not found. Troubleshooting will continue with provided body parameters.`);
+        }
+      } catch (err: any) {
+        steps.packetResolution = { error: err.message };
+      }
+    }
+
+    // Step 2: Payload Analysis & Byte Validation
+    if (effectivePayload === undefined || effectivePayload === null || (typeof effectivePayload === 'string' && !effectivePayload.trim())) {
+      recommendations.push('Payload is missing. Provide a valid hex/base64 payload or a valid packetId with rawPayload.');
+      return {
+        success: false,
+        phase: 'payload_analysis',
+        summary: 'Payload analysis failed: payload is empty or missing',
+        recommendations,
+        steps,
+        executionTimeMs: Date.now() - startTime,
+      };
+    }
+
+    const parsedBytes = this.parsePayloadToBytes(effectivePayload, dto.inputFormat);
+    const rawStr = typeof effectivePayload === 'string' ? effectivePayload.trim() : '';
+    const isCleanHex = /^[0-9a-fA-F]+$/.test(rawStr.replace(/^(0x)/i, '').replace(/[\s\-_:]/g, ''));
+    steps.payloadAnalysis = {
+      rawInput: typeof effectivePayload === 'string' && effectivePayload.length > 200 ? `${effectivePayload.slice(0, 200)}... (truncated)` : effectivePayload,
+      formatDetected: Array.isArray(effectivePayload) ? 'bytes' : isCleanHex ? 'hex' : 'base64_or_string',
+      byteCount: parsedBytes.bytes.length,
+      hexPreview: Buffer.from(parsedBytes.bytes).toString('hex').toUpperCase(),
+      fPort: effectiveFPort ?? 1,
+    };
+
+    if (parsedBytes.bytes.length === 0) {
+      recommendations.push('Payload parsed to 0 bytes. Check if input string has valid hex or base64 characters.');
+      return {
+        success: false,
+        phase: 'payload_analysis',
+        summary: 'Payload contains 0 bytes after conversion',
+        recommendations,
+        steps,
+        executionTimeMs: Date.now() - startTime,
+      };
+    }
+
+    // Step 3: Device Discovery (if devEui or deviceId available)
+    let matchedDevice: any = null;
+    const lookupEui = (effectiveDevEui || '').trim().replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+    if (lookupEui || dto.deviceId) {
+      try {
+        const ds = this.databaseService.getDataSourceForTable('devices');
+        // 1. Check rd_testing_devices
+        if (lookupEui) {
+          const rdRows = await ds.query(
+            `SELECT id, "deviceName", connectivity, "itemCode", "fwCode", "fwVersion", "hwVersion", "devEui", "serialNumber", status
+             FROM system_schema.rd_testing_devices
+             WHERE LOWER(REPLACE("devEui", ':', '')) = $1 LIMIT 1`,
+            [lookupEui],
+          ).catch(() => []);
+          if (rdRows && rdRows.length > 0) {
+            matchedDevice = { source: 'rd_testing_devices', ...rdRows[0] };
+          }
+        }
+        // 2. Check testing_devices / devices if not found in R&D
+        if (!matchedDevice && lookupEui) {
+          const devRows = await ds.query(
+            `SELECT id, device_name as "deviceName", item_code as "itemCode", fw_code as "fwCode", fw_version as "fwVersion", serial_number as "serialNumber", network_id as "networkId"
+             FROM devices.devices
+             WHERE LOWER(REPLACE(network_id, ':', '')) = $1 OR LOWER(REPLACE(serial_number, ':', '')) = $1 LIMIT 1`,
+            [lookupEui],
+          ).catch(() => []);
+          if (devRows && devRows.length > 0) {
+            matchedDevice = { source: 'devices.devices', ...devRows[0] };
+          }
+        }
+        if (matchedDevice) {
+          effectiveItemCode = effectiveItemCode || matchedDevice.itemCode;
+          effectiveFwCode = effectiveFwCode || matchedDevice.fwCode;
+          effectiveFwVersion = effectiveFwVersion || matchedDevice.fwVersion;
+          steps.deviceDiscovery = {
+            found: true,
+            source: matchedDevice.source,
+            deviceName: matchedDevice.deviceName,
+            itemCode: matchedDevice.itemCode,
+            fwCode: matchedDevice.fwCode,
+            fwVersion: matchedDevice.fwVersion,
+            serialNumber: matchedDevice.serialNumber,
+          };
+        } else {
+          steps.deviceDiscovery = { found: false, queriedEui: lookupEui, message: 'No registered device found for this DevEUI.' };
+          recommendations.push(`DevEUI '${effectiveDevEui}' is not registered in R&D devices or testing inventory. Consider registering it first.`);
+        }
+      } catch (err: any) {
+        steps.deviceDiscovery = { error: err.message };
+      }
+    }
+
+    // Step 4: Decoder Script Resolution
+    let matchedScript: any = null;
+    let matchTier: string | null = null;
+
+    if (dto.scriptId) {
+      const repo = this.getDecoderRepo();
+      matchedScript = await repo.findOne({ where: { id: dto.scriptId } });
+      matchTier = 'explicit_scriptId';
+    } else if (dto.script && dto.script.trim()) {
+      matchedScript = {
+        id: 'inline_test_script',
+        name: 'Inline Troubleshooting Script',
+        script: dto.script,
+        is_active: true,
+      };
+      matchTier = 'inline_script';
+    } else {
+      const resolveRes = await this.resolveDecoderScript({
+        itemCode: effectiveItemCode,
+        fwCode: effectiveFwCode,
+        fwVersion: effectiveFwVersion,
+        sku: dto.sku,
+        longFw: dto.longFw,
+      });
+      matchedScript = resolveRes.matched;
+      matchTier = resolveRes.matchTier;
+    }
+
+    steps.decoderResolution = {
+      matched: Boolean(matchedScript),
+      matchTier,
+      scriptId: matchedScript?.id,
+      scriptName: matchedScript?.name,
+      itemCodeUsed: effectiveItemCode || null,
+      fwCodeUsed: effectiveFwCode || null,
+      fwVersionUsed: effectiveFwVersion || null,
+      isActive: matchedScript?.is_active ?? null,
+    };
+
+    if (!matchedScript) {
+      recommendations.push(
+        `No decoder script matched for itemCode='${effectiveItemCode || ''}', fwCode='${effectiveFwCode || ''}'. ` +
+        `Register or enable an active decoder script in the Decoder plugin.`
+      );
+      return {
+        success: false,
+        phase: 'decoder_resolution',
+        summary: `No matching decoder script found for itemCode='${effectiveItemCode || 'unknown'}'`,
+        recommendations,
+        steps,
+        executionTimeMs: Date.now() - startTime,
+      };
+    }
+
+    if (!matchedScript.is_active && matchTier !== 'inline_script') {
+      recommendations.push(`Decoder script '${matchedScript.name}' (ID: ${matchedScript.id}) is disabled (isActive=false). Activate it to enable decoding.`);
+      return {
+        success: false,
+        phase: 'decoder_resolution',
+        summary: `Matched decoder script '${matchedScript.name}' is currently inactive`,
+        recommendations,
+        steps,
+        executionTimeMs: Date.now() - startTime,
+      };
+    }
+
+    // Step 5: Sandbox Execution
+    const execResult = this.executeSandboxScript(matchedScript.script, {
+      payload: effectivePayload,
+      fPort: effectiveFPort ?? 1,
+      inputFormat: dto.inputFormat,
+      timeoutMs: 3000,
+    });
+
+    steps.sandboxExecution = {
+      success: execResult.success,
+      executionTimeMs: execResult.executionTimeMs,
+      extractedKeys: execResult.data && typeof execResult.data === 'object' ? Object.keys(execResult.data) : [],
+      logs: execResult.logs,
+      warnings: execResult.warnings,
+      errors: execResult.errors,
+    };
+
+    if (!execResult.success || (execResult.errors && execResult.errors.length > 0)) {
+      const errStr = execResult.errors.join('; ');
+      if (errStr.includes('bounds') || errStr.includes('undefined')) {
+        recommendations.push(`Payload length is ${parsedBytes.bytes.length} bytes. The decoder may be indexing beyond payload size. Verify frame type / fPort.`);
+      }
+      recommendations.push(`Script execution failed: ${errStr}. Review sandbox logs and script syntax.`);
+    } else if (!execResult.data || Object.keys(execResult.data).length === 0) {
+      recommendations.push('Decoder executed but returned an empty data object. Check if fPort check inside script matched or if return structure is { data: {...} }.');
+    }
+
+    // Step 6: Packet Update if requested and successful
+    let packetUpdated = false;
+    if (dto.updatePacket && dto.packetId && execResult.success && execResult.data) {
+      try {
+        const ds = this.databaseService.getDataSourceForTable('device_packets');
+        await ds.query(
+          `UPDATE system_schema.device_packets SET decoded_payload = $1 WHERE id = $2`,
+          [JSON.stringify(execResult.data), dto.packetId],
+        );
+        await ds.query(
+          `UPDATE devices.device_packets SET decoded_payload = $1 WHERE id = $2`,
+          [JSON.stringify(execResult.data), dto.packetId],
+        ).catch(() => null);
+        packetUpdated = true;
+        if (this.realtimeService && typeof (this.realtimeService as any).emit === 'function') {
+          (this.realtimeService as any).emit('device:packet:updated', {
+            id: dto.packetId,
+            decodedPayload: execResult.data,
+          });
+        }
+      } catch (err: any) {
+        steps.packetUpdate = { error: err.message };
+      }
+    }
+
+    return {
+      success: execResult.success,
+      summary: execResult.success
+        ? `Decoded successfully using script '${matchedScript.name}' (${matchTier}) in ${execResult.executionTimeMs}ms`
+        : `Decoding failed with script '${matchedScript.name}': ${execResult.errors.join('; ')}`,
+      data: execResult.data,
+      decoder: {
+        id: matchedScript.id,
+        name: matchedScript.name,
+        matchTier,
+      },
+      bytes: execResult.bytes,
+      fPort: execResult.fPort,
+      warnings: execResult.warnings,
+      errors: execResult.errors,
+      logs: execResult.logs,
+      steps,
+      recommendations,
+      packetUpdated,
+      executionTimeMs: Date.now() - startTime,
+    };
   }
 
   // =========================================================================

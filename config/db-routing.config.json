@@ -36,6 +36,7 @@
     "device_test_batch_items": "core_db",
     "so_test_batches": "core_db",
     "preconfig_profile": "core_db",
-    "preconfig_regs": "core_db"
+    "preconfig_regs": "core_db",
+    "rd_testing_devices": "core_db"
   }
 }

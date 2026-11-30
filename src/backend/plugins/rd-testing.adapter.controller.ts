@@ -1,0 +1,370 @@
+import {
+  Controller,
+  Get,
+  Post,
+  Put,
+  Delete,
+  Body,
+  Query,
+  Param,
+  BadRequestException,
+  NotFoundException,
+  Logger,
+  Req,
+} from '@nestjs/common';
+import { DynamicDatabaseService } from '../database/dynamic-database.service';
+import { RdTestingDeviceEntity } from '../core-models/rd-testing-device.entity';
+import { ChirpstackNetworkServerEntity } from '../core-models/chirpstack-network-server.entity';
+import { DecoderAdapterController } from './decoder.adapter.controller';
+import { randomUUID } from 'crypto';
+
+@Controller()
+export class RdTestingAdapterController {
+  private readonly logger = new Logger(RdTestingAdapterController.name);
+
+  constructor(private readonly databaseService: DynamicDatabaseService) {}
+
+  @Get(['api/plugins/rd-testing/status', 'api/v1/plugins/rd-testing/status'])
+  async getStatus() {
+    return {
+      plugin: 'rd-testing',
+      status: 'online',
+      version: '1.0.0',
+      description: 'R&D Product Testing & Flexible Registration Flow (LoRaWAN & Sigfox)',
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  @Get(['api/plugins/rd-testing/devices', 'api/v1/plugins/rd-testing/devices'])
+  async getDevices(
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('connectivity') connectivity?: string,
+    @Query('q') q?: string,
+  ) {
+    const repo = this.databaseService.getRepositoryForTable('rd_testing_devices', RdTestingDeviceEntity);
+    const pageNum = Math.max(1, parseInt(page || '1', 10));
+    const pageSize = Math.min(100, Math.max(1, parseInt(limit || '20', 10)));
+    const skip = (pageNum - 1) * pageSize;
+
+    const queryBuilder = repo.createQueryBuilder('d');
+
+    if (connectivity) {
+      queryBuilder.andWhere('d.connectivity = :connectivity', { connectivity });
+    }
+
+    if (q && q.trim()) {
+      const kw = `%${q.trim().toLowerCase()}%`;
+      queryBuilder.andWhere(
+        '(LOWER(d.deviceName) LIKE :kw OR LOWER(d.devEui) LIKE :kw OR LOWER(d.itemCode) LIKE :kw OR LOWER(d.serialNumber) LIKE :kw)',
+        { kw },
+      );
+    }
+
+    queryBuilder.orderBy('d.createdAt', 'DESC');
+    queryBuilder.skip(skip).take(pageSize);
+
+    const [items, total] = await queryBuilder.getManyAndCount();
+
+    return {
+      success: true,
+      data: items,
+      total,
+      page: pageNum,
+      limit: pageSize,
+      totalPages: Math.ceil(total / pageSize),
+    };
+  }
+
+  @Get(['api/plugins/rd-testing/devices/:id', 'api/v1/plugins/rd-testing/devices/:id'])
+  async getDeviceById(@Param('id') id: string) {
+    const repo = this.databaseService.getRepositoryForTable('rd_testing_devices', RdTestingDeviceEntity);
+    const device = await repo.findOne({ where: { id } });
+    if (!device) {
+      throw new NotFoundException(`R&D Testing Device with ID '${id}' not found`);
+    }
+    return {
+      success: true,
+      data: device,
+    };
+  }
+
+  @Put(['api/plugins/rd-testing/devices/:id', 'api/v1/plugins/rd-testing/devices/:id'])
+  async updateDevice(@Param('id') id: string, @Body() body: any) {
+    const repo = this.databaseService.getRepositoryForTable('rd_testing_devices', RdTestingDeviceEntity);
+    const device = await repo.findOne({ where: { id } });
+    if (!device) {
+      throw new NotFoundException(`R&D Testing Device with ID '${id}' not found`);
+    }
+    if (body.deviceName !== undefined) device.deviceName = String(body.deviceName).trim();
+    if (body.connectivity !== undefined) device.connectivity = String(body.connectivity).trim();
+    if (body.fwVersion !== undefined) device.fwVersion = body.fwVersion;
+    if (body.fwCode !== undefined) device.fwCode = body.fwCode;
+    if (body.hwVersion !== undefined) device.hwVersion = body.hwVersion;
+    if (body.meVersion !== undefined) device.meVersion = body.meVersion;
+    if (body.itemCode !== undefined) device.itemCode = body.itemCode;
+    if (body.serialNumber !== undefined) device.serialNumber = body.serialNumber;
+    if (body.regionCode !== undefined) device.regionCode = body.regionCode;
+    if (body.deviceClass !== undefined) device.deviceClass = body.deviceClass;
+    if (body.sensorType !== undefined) device.sensorType = body.sensorType;
+    if (body.status !== undefined) device.status = body.status;
+    if (body.metadata !== undefined) {
+      device.metadata = { ...(device.metadata || {}), ...body.metadata };
+    }
+    device.updatedAt = new Date();
+    const updated = await repo.save(device);
+    return {
+      success: true,
+      message: 'Cập nhật thiết bị R&D thành công',
+      data: updated,
+    };
+  }
+
+  @Delete(['api/plugins/rd-testing/devices/:id', 'api/v1/plugins/rd-testing/devices/:id'])
+  async deleteDevice(@Param('id') id: string) {
+    const repo = this.databaseService.getRepositoryForTable('rd_testing_devices', RdTestingDeviceEntity);
+    const device = await repo.findOne({ where: { id } });
+    if (!device) {
+      throw new NotFoundException(`R&D Testing Device with ID '${id}' not found`);
+    }
+    await repo.delete(id);
+    return {
+      success: true,
+      message: `Đã xóa thiết bị R&D ID: ${id}`,
+    };
+  }
+
+  @Post(['api/plugins/rd-testing/register-device-flow', 'api/v1/plugins/rd-testing/register-device-flow'])
+  async registerDeviceFlow(@Body() body: any, @Req() request?: any) {
+    try {
+      // Step 1: Device Name & Connectivity
+      const deviceName = (body?.deviceName || body?.device_name || '').trim();
+      const connectivity = (body?.connectivity || 'LoRaWAN').trim();
+      if (!deviceName) {
+        throw new BadRequestException('Tên thiết bị (Device Name) là bắt buộc cho kiểm thử R&D');
+      }
+
+      // Step 2: Cable Readback Registers (Optional Serial Number, strictly no SO/WA required)
+      const fwVersion = (body?.fwVersion || body?.FW_VERSION || '').trim() || null;
+      const fwCode = (body?.fwCode || body?.FW_CODE || '').trim() || null;
+      const hwVersion = String(body?.hwVersion ?? body?.HW_VERSION ?? '').trim() || null;
+      const meVersion = (body?.meVersion || body?.ME_VERSION || '').trim() || null;
+      const devEui = (body?.devEui || body?.deviceEUI || '').trim().replace(/[^0-9a-fA-F]/g, '').toUpperCase() || null;
+      const appEui = (body?.appEui || body?.LRW_appEUI || '').trim().replace(/[^0-9a-fA-F]/g, '').toUpperCase() || null;
+      const appKey = (body?.appKey || body?.LRW_appKey || '').trim().replace(/[^0-9a-fA-F]/g, '').toUpperCase() || null;
+      const itemCode = (body?.itemCode || body?.ITEM_CODE || '').trim() || null;
+      const serialNumber = (body?.serialNumber || body?.SERIAL_NUMBER || '').trim() || null;
+      const regionCode = (body?.regionCode || 'AS923-1').trim();
+      const deviceClass = (body?.deviceClass || 'CLASS_A').trim();
+      const sensorType = (body?.sensorType || '1').trim();
+
+      const registeredBy = (
+        request?.user?.username ||
+        body?.registeredBy ||
+        body?.createdBy ||
+        body?.username ||
+        'rd-engineer'
+      ).trim();
+
+      // Step 3: Network Server Registration (ChirpStack for LoRaWAN or Sigfox Adapter)
+      const serverId = (body?.serverId || '').trim();
+      let tenantId = (body?.tenantId || '').trim();
+      let applicationId = (body?.applicationId || '').trim();
+      let deviceProfileId = (body?.deviceProfileId || '').trim();
+      let networkRegistrationResult: any = { status: 'SKIPPED' };
+
+      if (connectivity === 'LoRaWAN' && serverId) {
+        const serverRepo = this.databaseService.getRepositoryForTable('network_servers', ChirpstackNetworkServerEntity);
+        const serverRecord = await serverRepo.findOne({ where: { id: serverId, isActive: true } });
+        if (serverRecord) {
+          tenantId = tenantId || serverRecord.tenantId || '';
+          applicationId = applicationId || serverRecord.applicationId || '';
+          const serverUrl = serverRecord.apiUrl.replace(/\/+$/, '');
+          const apiToken = serverRecord.apiToken;
+
+          if (devEui && serverUrl && apiToken && applicationId) {
+            try {
+              // 1. Fetch available device profiles if deviceProfileId is missing
+              if (!deviceProfileId && tenantId) {
+                const dpRes = await fetch(
+                  `${serverUrl}/api/device-profiles?limit=50&tenantId=${encodeURIComponent(tenantId)}`,
+                  {
+                    headers: { Accept: 'application/json', Authorization: `Bearer ${apiToken}` },
+                    signal: AbortSignal.timeout(8000),
+                  },
+                );
+                if (dpRes.ok) {
+                  const dpData: any = await dpRes.json();
+                  const list = Array.isArray(dpData?.result) ? dpData.result : [];
+                  const matched = list.find((p: any) =>
+                    String(p.name || '').toUpperCase().includes(regionCode.toUpperCase()),
+                  ) || list[0];
+                  if (matched) deviceProfileId = matched.id;
+                }
+              }
+
+              // 2. Register Device on ChirpStack v4
+              const createDevicePayload = {
+                device: {
+                  devEui,
+                  name: deviceName,
+                  description: `R&D Testing Device registered by ${registeredBy}`,
+                  applicationId,
+                  deviceProfileId: deviceProfileId || undefined,
+                  isDisabled: false,
+                  skipFcntCheck: true,
+                },
+              };
+
+              const createRes = await fetch(`${serverUrl}/api/devices`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Accept: 'application/json',
+                  Authorization: `Bearer ${apiToken}`,
+                },
+                body: JSON.stringify(createDevicePayload),
+                signal: AbortSignal.timeout(8000),
+              });
+
+              // 3. Register Keys (OTAA appKey)
+              if ((createRes.ok || createRes.status === 409) && appKey) {
+                await fetch(`${serverUrl}/api/devices/${encodeURIComponent(devEui)}/keys`, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                    Authorization: `Bearer ${apiToken}`,
+                  },
+                  body: JSON.stringify({
+                    deviceKeys: {
+                      devEui,
+                      nwkKey: appKey,
+                      appKey,
+                    },
+                  }),
+                  signal: AbortSignal.timeout(8000),
+                }).catch(() => null);
+              }
+
+              networkRegistrationResult = {
+                status: createRes.ok ? 'SUCCESS' : createRes.status === 409 ? 'ALREADY_EXISTS' : 'FAILED',
+                httpStatus: createRes.status,
+                server: serverRecord.name,
+              };
+            } catch (err: any) {
+              this.logger.warn(`Network server registration failed: ${err.message}`);
+              networkRegistrationResult = { status: 'ERROR', message: err.message };
+            }
+          }
+        }
+      } else if (connectivity === 'Sigfox') {
+        networkRegistrationResult = {
+          status: 'SUCCESS',
+          protocol: 'Sigfox',
+          note: 'Sigfox PAC / ID metadata acknowledged for R&D troubleshooting',
+        };
+      }
+
+      // Save to rd_testing_devices table
+      const repo = this.databaseService.getRepositoryForTable('rd_testing_devices', RdTestingDeviceEntity);
+      const recordId = randomUUID();
+
+      const rdDevice = repo.create({
+        id: recordId,
+        deviceName,
+        connectivity,
+        fwVersion,
+        fwCode,
+        hwVersion,
+        meVersion,
+        devEui,
+        appEui,
+        appKey,
+        itemCode,
+        serialNumber,
+        regionCode,
+        deviceClass,
+        sensorType,
+        registeredBy,
+        registeredAt: new Date(),
+        serverId: serverId || null,
+        tenantId: tenantId || null,
+        applicationId: applicationId || null,
+        deviceProfileId: deviceProfileId || null,
+        status: 'ACTIVE',
+        metadata: {
+          rawRegisters: body?.rawRegisters || {},
+          registrationResult: networkRegistrationResult,
+        },
+      });
+
+      const saved = await repo.save(rdDevice);
+      this.logger.log(`Created R&D testing device: ${saved.deviceName} (${saved.connectivity}) ID=${saved.id}`);
+
+      return {
+        success: true,
+        message: 'Đăng ký thiết bị R&D thành công',
+        device: saved,
+        networkResult: networkRegistrationResult,
+      };
+    } catch (err: any) {
+      this.logger.error(`Error in registerDeviceFlow: ${err.message}`);
+      throw new BadRequestException(err.message || 'Lỗi đăng ký thiết bị R&D');
+    }
+  }
+
+  @Get(['api/plugins/rd-testing/troubleshoot/uplinks', 'api/v1/plugins/rd-testing/troubleshoot/uplinks'])
+  async getTroubleshootUplinks(@Query('devEui') devEui?: string, @Query('limit') limit?: string) {
+    const rawLimit = Math.min(100, Math.max(1, parseInt(limit || '30', 10)));
+    const cleanEui = devEui ? devEui.trim().replace(/[^0-9a-fA-F]/g, '').toLowerCase() : '';
+
+    try {
+      const ds = this.databaseService.getDataSourceForTable('device_packets') || this.databaseService.getDataSourceForTable('devices');
+      if (!ds) throw new Error('Database connection unavailable');
+
+      const sql = cleanEui
+        ? `SELECT id, device_id as "deviceId", dev_eui as "devEui", f_port as "fPort", f_cnt as "fCnt", 
+                  raw_payload as "rawPayload", decoded_payload as "decodedPayload", rssi, snr, frequency, created_at as "createdAt"
+           FROM system_schema.device_packets 
+           WHERE LOWER(REPLACE(dev_eui, ':', '')) = $1 
+           ORDER BY created_at DESC LIMIT $2`
+        : `SELECT id, device_id as "deviceId", dev_eui as "devEui", f_port as "fPort", f_cnt as "fCnt", 
+                  raw_payload as "rawPayload", decoded_payload as "decodedPayload", rssi, snr, frequency, created_at as "createdAt"
+           FROM system_schema.device_packets 
+           ORDER BY created_at DESC LIMIT $1`;
+
+      const params = cleanEui ? [cleanEui, rawLimit] : [rawLimit];
+      const result = await ds.query(sql, params);
+
+      return {
+        success: true,
+        data: Array.isArray(result) ? result : [],
+        count: Array.isArray(result) ? result.length : 0,
+      };
+    } catch (err: any) {
+      return { success: false, data: [], error: err.message };
+    }
+  }
+
+  @Post(['api/plugins/rd-testing/troubleshoot/decode', 'api/v1/plugins/rd-testing/troubleshoot/decode'])
+  async troubleshootDecode(@Body() body: any) {
+    const decoder = new DecoderAdapterController(this.databaseService);
+    return decoder.troubleshootDecoder({
+      packetId: body.packetId,
+      payload: body.payload || body.rawPayload,
+      fPort: body.fPort,
+      devEui: body.devEui,
+      deviceId: body.deviceId,
+      itemCode: body.itemCode,
+      fwCode: body.fwCode,
+      fwVersion: body.fwVersion,
+      sku: body.sku,
+      longFw: body.longFw,
+      scriptId: body.scriptId,
+      script: body.script,
+      inputFormat: body.inputFormat,
+      updatePacket: body.updatePacket,
+    });
+  }
+}

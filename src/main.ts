@@ -8,6 +8,12 @@ import { json, urlencoded } from 'express';
 import { AppModule } from './app.module';
 
 function validateRequiredEnvironment(): void {
+  process.on('unhandledRejection', (reason, promise) => {
+    console.error('⚠️ [Process] Unhandled Rejection:', reason);
+  });
+  process.on('uncaughtException', (error) => {
+    console.error('⚠️ [Process] Uncaught Exception:', error);
+  });
   const requiredVars = [
     'JWT_SECRET',
     'DB_HOST',

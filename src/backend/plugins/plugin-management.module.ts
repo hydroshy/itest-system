@@ -14,6 +14,8 @@ import { TestingAdapterController } from './testing.adapter.controller';
 import { DeviceAdapterController } from './device.adapter.controller';
 import { DecoderAdapterController } from './decoder.adapter.controller';
 import { SoTestBatchAdapterController } from './so-test-batch.adapter.controller';
+import { RdTestingAdapterController } from './rd-testing.adapter.controller';
+import { DevicePayloadAdapterController } from './device-payload.adapter.controller';
 import { DisClientService } from './dis-client/dis-client.service';
 
 @Module({
@@ -30,6 +32,8 @@ import { DisClientService } from './dis-client/dis-client.service';
     DeviceAdapterController,
     DecoderAdapterController,
     SoTestBatchAdapterController,
+    RdTestingAdapterController,
+    DevicePayloadAdapterController,
   ],
   providers: [PluginStorageService, PluginManagerService, DisClientService],
   exports: [PluginStorageService, PluginManagerService, DisClientService],
