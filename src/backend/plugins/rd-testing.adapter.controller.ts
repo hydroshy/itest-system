@@ -154,16 +154,14 @@ export class RdTestingAdapterController {
       const appKey = (body?.appKey || body?.LRW_appKey || '').trim().replace(/[^0-9a-fA-F]/g, '').toUpperCase() || null;
       const itemCode = (body?.itemCode || body?.ITEM_CODE || '').trim() || null;
       const serialNumber = (body?.serialNumber || body?.SERIAL_NUMBER || '').trim() || null;
-      const regionCode = (body?.regionCode || 'AS923-1').trim();
-      const deviceClass = (body?.deviceClass || 'CLASS_A').trim();
-      const sensorType = (body?.sensorType || '1').trim();
+      const regionCode = (body?.regionCode || '1: AS923-1').trim();
+      const deviceClass = (body?.deviceClass || '0: Class A').trim();
 
       const registeredBy = (
         request?.user?.username ||
+        request?.user?.name ||
         body?.registeredBy ||
-        body?.createdBy ||
-        body?.username ||
-        'rd-engineer'
+        'tester'
       ).trim();
 
       // Step 3: Network Server Registration (ChirpStack for LoRaWAN or Sigfox Adapter)
@@ -175,7 +173,10 @@ export class RdTestingAdapterController {
 
       if (connectivity === 'LoRaWAN' && serverId) {
         const serverRepo = this.databaseService.getRepositoryForTable('network_servers', ChirpstackNetworkServerEntity);
-        const serverRecord = await serverRepo.findOne({ where: { id: serverId, isActive: true } });
+        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(serverId);
+        const serverRecord = isUuid
+          ? await serverRepo.findOne({ where: { id: serverId, isActive: true } }).catch(() => null)
+          : await serverRepo.findOne({ where: { isActive: true } }).catch(() => null);
         if (serverRecord) {
           tenantId = tenantId || serverRecord.tenantId || '';
           applicationId = applicationId || serverRecord.applicationId || '';
@@ -285,7 +286,7 @@ export class RdTestingAdapterController {
         serialNumber,
         regionCode,
         deviceClass,
-        sensorType,
+        sensorType: null,
         registeredBy,
         registeredAt: new Date(),
         serverId: serverId || null,

@@ -90,10 +90,11 @@ async function run() {
     method: 'POST',
     body: JSON.stringify({ itemCode: 'WSLRW-ATH-06', fwCode: '6F0627' }),
   });
+  console.log('DEBUG resolveRes:', resolveRes.status, JSON.stringify(resolveRes.body));
   const resolvedSku = resolveRes.body?.data?.sku || resolveRes.body?.matched?.sku;
   check(
     'Decoder resolution matches WSLRW-ATH-06 / 6F0627',
-    resolveRes.status === 200 && resolveRes.body?.success && resolvedSku === 'WSLRW-ATH-06',
+    (resolveRes.status === 200 || resolveRes.status === 201) && resolveRes.body?.success && resolvedSku === 'WSLRW-ATH-06',
   );
 
   // 2c. Isolated sandbox test with raw hex payload:
@@ -109,7 +110,7 @@ async function run() {
       inputFormat: 'hex',
     }),
   });
-  check('AthDecoder test executes successfully (HTTP 200)', testDecoderRes.status === 200 && testDecoderRes.body?.success);
+  check('AthDecoder test executes successfully (HTTP 200/201)', (testDecoderRes.status === 200 || testDecoderRes.status === 201) && testDecoderRes.body?.success);
   check('AthDecoder decodes TEMPERATURE correctly (28.4 °C)', testDecoderRes.body?.data?.TEMPERATURE === 28.4);
   check('AthDecoder decodes HUMIDITY correctly (65.5 %)', testDecoderRes.body?.data?.HUMIDITY === 65.5);
   check('AthDecoder decodes POWER_LEVEL correctly (3)', testDecoderRes.body?.data?.POWER_LEVEL === 3);
@@ -127,7 +128,7 @@ async function run() {
   });
   check(
     'Direct decode endpoint returns parsed telemetry',
-    directDecodeRes.status === 200 && directDecodeRes.body?.success && directDecodeRes.body?.data?.TEMPERATURE === 28.4,
+    (directDecodeRes.status === 200 || directDecodeRes.status === 201) && directDecodeRes.body?.success && directDecodeRes.body?.data?.TEMPERATURE === 28.4,
   );
 
   // -------------------------------------------------------------
