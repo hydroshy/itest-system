@@ -165,15 +165,37 @@ export const SYSTEM_MENU_ITEMS: MenuItemDto[] = [
     order: 15,
   },
   {
-    id: 'rd-testing:main',
-    title: 'RD Testing',
-    description: 'Kiểm thử sản phẩm R&D linh hoạt (LoRaWAN & Sigfox, cắm cáp đọc thông tin, tự động đăng ký Network Server)',
-    icon: 'Cpu',
-    route: '/plugins/rd-testing',
+    id: 'rd-testing:register',
+    title: 'RD Create Device',
+    description: 'Đăng ký thiết bị R&D',
+    icon: 'CirclePlus',
+    route: '/plugins/rd-testing?tab=register',
     pluginId: 'rd-testing',
     tab: 'register',
     category: 'plugin',
     order: 17,
+  },
+  {
+    id: 'rd-testing:devices',
+    title: 'RD List Device',
+    description: 'Danh sách thiết bị R&D đã đăng ký',
+    icon: 'List',
+    route: '/plugins/rd-testing?tab=devices',
+    pluginId: 'rd-testing',
+    tab: 'devices',
+    category: 'plugin',
+    order: 18,
+  },
+  {
+    id: 'rd-testing:troubleshoot',
+    title: 'RD Decode Uplink',
+    description: 'Decode uplink của thiết bị R&D',
+    icon: 'Activity',
+    route: '/plugins/rd-testing?tab=troubleshoot',
+    pluginId: 'rd-testing',
+    tab: 'troubleshoot',
+    category: 'plugin',
+    order: 19,
   },
   {
     id: 'device-payload:main',
@@ -455,7 +477,7 @@ export class MenuService implements OnModuleInit {
             });
           // Keep existing IDs/permissions; expose newly introduced view cards even on older databases.
           for (const item of SYSTEM_MENU_ITEMS.filter(
-            (item) => item.pluginId === 'lorawan-chirpstack' || item.pluginId === 'testing',
+            (item) => item.pluginId === 'lorawan-chirpstack' || item.pluginId === 'testing' || item.pluginId === 'rd-testing',
           )) {
             if (!normalizedRows.some((row) => row.id === item.id)) normalizedRows.push({ ...item });
           }

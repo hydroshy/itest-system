@@ -89,6 +89,37 @@ export class RdTestingAdapterController {
     };
   }
 
+  @Post(['api/plugins/rd-testing/devices/:id/refresh-status', 'api/v1/plugins/rd-testing/devices/:id/refresh-status'])
+  async refreshDeviceStatus(@Param('id') id: string) {
+    const repo = this.databaseService.getRepositoryForTable('rd_testing_devices', RdTestingDeviceEntity);
+    const device = await repo.findOne({ where: { id } });
+    if (!device) throw new NotFoundException(`R&D Testing Device with ID '${id}' not found`);
+
+    if (device.connectivity !== 'LoRaWAN' || !device.serverId || !device.devEui) {
+      return { success: true, data: { id: device.id, networkStatus: device.status || 'UNKNOWN' } };
+    }
+
+    const serverRepo = this.databaseService.getRepositoryForTable('network_servers', ChirpstackNetworkServerEntity);
+    const server = await serverRepo.findOne({ where: { id: device.serverId, isActive: true } });
+    if (!server) throw new BadRequestException('Không tìm thấy Network Server đang hoạt động');
+
+    const response = await fetch(`${server.apiUrl.replace(/\/+$/, '')}/api/devices/${encodeURIComponent(device.devEui)}`, {
+      headers: { Accept: 'application/json', Authorization: `Bearer ${server.apiToken}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (response.status === 404) {
+      device.status = 'NOT_FOUND';
+    } else if (!response.ok) {
+      throw new BadRequestException(`Không thể đồng bộ trạng thái Network Server (HTTP ${response.status})`);
+    } else {
+      const payload: any = await response.json();
+      device.status = payload?.device?.isDisabled ? 'DISABLED' : 'ACTIVE';
+    }
+    device.updatedAt = new Date();
+    await repo.save(device);
+    return { success: true, data: { id: device.id, networkStatus: device.status } };
+  }
+
   @Put(['api/plugins/rd-testing/devices/:id', 'api/v1/plugins/rd-testing/devices/:id'])
   async updateDevice(@Param('id') id: string, @Body() body: any) {
     const repo = this.databaseService.getRepositoryForTable('rd_testing_devices', RdTestingDeviceEntity);
@@ -166,25 +197,28 @@ export class RdTestingAdapterController {
 
       // Step 3: Network Server Registration (ChirpStack for LoRaWAN or Sigfox Adapter)
       const serverId = (body?.serverId || '').trim();
-      let tenantId = (body?.tenantId || '').trim();
-      let applicationId = (body?.applicationId || '').trim();
+      let tenantId = '';
+      let applicationId = '';
       let deviceProfileId = (body?.deviceProfileId || '').trim();
       let networkRegistrationResult: any = { status: 'SKIPPED' };
 
-      if (connectivity === 'LoRaWAN' && serverId) {
+      if (connectivity === 'LoRaWAN') {
+        if (!serverId) {
+          throw new BadRequestException('Chọn Network Server hợp lệ');
+        }
         const serverRepo = this.databaseService.getRepositoryForTable('network_servers', ChirpstackNetworkServerEntity);
-        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(serverId);
-        const serverRecord = isUuid
-          ? await serverRepo.findOne({ where: { id: serverId, isActive: true } }).catch(() => null)
-          : await serverRepo.findOne({ where: { isActive: true } }).catch(() => null);
-        if (serverRecord) {
-          tenantId = tenantId || serverRecord.tenantId || '';
-          applicationId = applicationId || serverRecord.applicationId || '';
-          const serverUrl = serverRecord.apiUrl.replace(/\/+$/, '');
-          const apiToken = serverRecord.apiToken;
-
-          if (devEui && serverUrl && apiToken && applicationId) {
-            try {
+        const serverRecord = await serverRepo.findOne({ where: { id: serverId, isActive: true } });
+        if (!serverRecord?.applicationId?.trim()) {
+          throw new BadRequestException('Server chưa cấu hình Application Testing Unit mặc định');
+        }
+        tenantId = serverRecord.tenantId || '';
+        applicationId = serverRecord.applicationId.trim();
+        const serverUrl = serverRecord.apiUrl.replace(/\/+$/, '');
+        const apiToken = serverRecord.apiToken;
+        if (!devEui || !serverUrl || !apiToken) {
+          throw new BadRequestException('Thiếu thông tin thiết bị hoặc Network Server');
+        }
+        try {
               // 1. Fetch available device profiles if deviceProfileId is missing
               if (!deviceProfileId && tenantId) {
                 const dpRes = await fetch(
@@ -257,7 +291,8 @@ export class RdTestingAdapterController {
               this.logger.warn(`Network server registration failed: ${err.message}`);
               networkRegistrationResult = { status: 'ERROR', message: err.message };
             }
-          }
+        if (!['SUCCESS', 'ALREADY_EXISTS'].includes(networkRegistrationResult.status)) {
+          throw new BadRequestException('Đăng ký Network Server thất bại');
         }
       } else if (connectivity === 'Sigfox') {
         networkRegistrationResult = {
