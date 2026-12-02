@@ -1416,7 +1416,7 @@ function Decode(fPort, bytes) {
     return { buffer: Buffer.alloc(0), bytes: [] };
   }
 
-  private executeSandboxScript(
+  executeSandboxScript(
     scriptContent: string,
     options: {
       payload: string | number[];

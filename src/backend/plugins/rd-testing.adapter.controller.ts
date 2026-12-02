@@ -351,35 +351,140 @@ export class RdTestingAdapterController {
   }
 
   @Get(['api/plugins/rd-testing/troubleshoot/uplinks', 'api/v1/plugins/rd-testing/troubleshoot/uplinks'])
-  async getTroubleshootUplinks(@Query('devEui') devEui?: string, @Query('limit') limit?: string) {
-    const rawLimit = Math.min(100, Math.max(1, parseInt(limit || '30', 10)));
-    const cleanEui = devEui ? devEui.trim().replace(/[^0-9a-fA-F]/g, '').toLowerCase() : '';
+  async getTroubleshootUplinks(
+    @Query('devEui') devEui?: string,
+    @Query('startTime') startTime?: string,
+    @Query('endTime') endTime?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ) {
+    const pageNum = Math.max(1, parseInt(page || '1', 10) || 1);
+    const pageSize = Math.min(100, Math.max(1, parseInt(limit || '40', 10) || 40));
+    const offset = (pageNum - 1) * pageSize;
+
+    if (!devEui || !devEui.trim()) {
+      throw new BadRequestException('devEui is required');
+    }
+    // Older callers (and legacy E2E) omit the range; default to all history.
+    const startMs = startTime ? Date.parse(startTime) : Date.parse('1970-01-01T00:00:00.000Z');
+    const endMs = endTime ? Date.parse(endTime) : Date.parse('2100-01-01T00:00:00.000Z');
+    if ([startMs, endMs].some((n) => !Number.isFinite(n))) {
+      throw new BadRequestException('startTime and endTime must be valid ISO8601 timestamps');
+    }
+    if (startMs > endMs) {
+      throw new BadRequestException('startTime must be less than or equal to endTime');
+    }
+
+    // Normalize in app code only. Wrapping dev_eui in LOWER/REPLACE kills index usage.
+    const cleanEui = devEui.trim().toLowerCase().replace(/:/g, '');
+    const startIso = new Date(startMs).toISOString();
+    const endIso = new Date(endMs).toISOString();
 
     try {
       const ds = this.databaseService.getDataSourceForTable('device_packets') || this.databaseService.getDataSourceForTable('devices');
       if (!ds) throw new Error('Database connection unavailable');
 
-      const sql = cleanEui
-        ? `SELECT id, device_id as "deviceId", dev_eui as "devEui", f_port as "fPort", f_cnt as "fCnt", 
-                  raw_payload as "rawPayload", decoded_payload as "decodedPayload", rssi, snr, frequency, created_at as "createdAt"
-           FROM system_schema.device_packets 
-           WHERE LOWER(REPLACE(dev_eui, ':', '')) = $1 
-           ORDER BY created_at DESC LIMIT $2`
-        : `SELECT id, device_id as "deviceId", dev_eui as "devEui", f_port as "fPort", f_cnt as "fCnt", 
-                  raw_payload as "rawPayload", decoded_payload as "decodedPayload", rssi, snr, frequency, created_at as "createdAt"
-           FROM system_schema.device_packets 
-           ORDER BY created_at DESC LIMIT $1`;
+      const where = `dev_eui = $1 AND created_at >= $2::timestamptz AND created_at < $3::timestamptz`;
+      const baseParams = [cleanEui, startIso, endIso];
+      const countRes = await ds.query(`SELECT COUNT(*)::int AS total FROM devices.device_packets WHERE ${where}`, baseParams);
+      const total = Number(countRes[0]?.total || 0);
+      const totalPages = Math.ceil(total / pageSize);
 
-      const params = cleanEui ? [cleanEui, rawLimit] : [rawLimit];
-      const result = await ds.query(sql, params);
+      const selectSql = `
+        SELECT id, f_port as "fPort", f_cnt as "fCnt", raw_payload as "rawPayload",
+               COALESCE(decoded_payload, '{}'::jsonb) as "decodedPayload", rssi, snr,
+               created_at as "createdAt"
+        FROM devices.device_packets
+        WHERE ${where}
+        ORDER BY created_at DESC, id DESC
+        LIMIT $${baseParams.length + 1} OFFSET $${baseParams.length + 2}`;
+      let rows = await ds.query(selectSql, [...baseParams, pageSize, offset]);
+
+      // Decode-on-read: only rows with empty decoded payload. Script resolved once per device.
+      const decodeErrors = new Map<string, string>();
+      const pending = rows.filter((r: any) => {
+        const d = r.decodedPayload;
+        return d === null || d === undefined || typeof d !== 'object' || Object.keys(d).length === 0;
+      });
+      if (pending.length > 0) {
+        try {
+          const decoder = new DecoderAdapterController(this.databaseService);
+          const rdRows = await ds.query(
+            `SELECT "itemCode", "fwCode", "fwVersion" FROM system_schema.rd_testing_devices
+             WHERE LOWER(REPLACE("devEui", ':', '')) = $1 LIMIT 1`,
+            [cleanEui],
+          );
+          const deviceMeta = rdRows[0] || {};
+          const resolved = await decoder.resolveDecoderScript({
+            itemCode: deviceMeta.itemCode,
+            fwCode: deviceMeta.fwCode,
+            fwVersion: deviceMeta.fwVersion,
+          });
+          const script = resolved.matched;
+          if (!script || !script.script) {
+            const reason = `No active decoder script for itemCode=${deviceMeta.itemCode || ''}, fwCode=${deviceMeta.fwCode || ''}`;
+            pending.forEach((r: any) => decodeErrors.set(String(r.id), reason));
+          } else {
+            const updates: Array<{ id: string; val: any }> = [];
+            for (const row of pending) {
+              try {
+                const result = decoder.executeSandboxScript(script.script, {
+                  payload: row.rawPayload,
+                  fPort: row.fPort ?? 1,
+                  inputFormat: script.input_format === 'base64' ? 'base64' : 'hex',
+                  timeoutMs: 3000,
+                });
+                if (!result.success || !result.data || typeof result.data !== 'object' || Object.keys(result.data).length === 0) {
+                  decodeErrors.set(String(row.id), result.errors?.join('; ') || 'Decoder returned empty payload');
+                  continue;
+                }
+                // Ignore warnings-only results; require actual decoded keys; preserve uppercase keys verbatim.
+                updates.push({ id: String(row.id), val: result.data });
+              } catch (err: any) {
+                decodeErrors.set(String(row.id), err.message || 'Decoder sandbox failed');
+              }
+            }
+            if (updates.length > 0) {
+              const valuesSql = updates.map((_, i) => `($${i * 2 + 1}, $${i * 2 + 2}::jsonb)`).join(', ');
+              const flat = updates.flatMap((u) => [u.id, JSON.stringify(u.val)]);
+              await ds.query(
+                `UPDATE devices.device_packets AS p
+                 SET decoded_payload = v.val, payload_decoded = v.val
+                 FROM (VALUES ${valuesSql}) AS v(id, val)
+                 WHERE p.id = v.id::uuid
+                   AND (p.decoded_payload IS NULL OR p.decoded_payload::text IN ('{}','null'))`,
+                flat,
+              );
+            }
+          }
+        } catch (err: any) {
+          this.logger.warn(`Decode-on-read failed for ${cleanEui}: ${err.message}`);
+          pending.forEach((r: any) => {
+            if (!decodeErrors.has(String(r.id))) decodeErrors.set(String(r.id), err.message || 'Decode-on-read failed');
+          });
+        }
+        // Re-select page so response reflects freshly written decoded payloads.
+        rows = await ds.query(selectSql, [...baseParams, pageSize, offset]);
+      }
+
+      const data = rows.map((r: any) => {
+        const { id, ...rest } = r;
+        const error = decodeErrors.get(String(id));
+        return error ? { ...rest, decodeError: error } : rest;
+      });
 
       return {
         success: true,
-        data: Array.isArray(result) ? result : [],
-        count: Array.isArray(result) ? result.length : 0,
+        data,
+        count: data.length,
+        total,
+        totalPages,
+        page: pageNum,
+        limit: pageSize,
       };
     } catch (err: any) {
-      return { success: false, data: [], error: err.message };
+      this.logger.error(`Error querying R&D troubleshoot uplinks: ${err.message}`);
+      throw new BadRequestException(err.message || 'Failed to query uplinks');
     }
   }
 
