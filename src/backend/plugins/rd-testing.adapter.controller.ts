@@ -185,8 +185,9 @@ export class RdTestingAdapterController {
       const appKey = (body?.appKey || body?.LRW_appKey || '').trim().replace(/[^0-9a-fA-F]/g, '').toUpperCase() || null;
       const itemCode = (body?.itemCode || body?.ITEM_CODE || '').trim() || null;
       const serialNumber = (body?.serialNumber || body?.SERIAL_NUMBER || '').trim() || null;
-      const regionCode = (body?.regionCode || '1: AS923-1').trim();
-      const deviceClass = (body?.deviceClass || '0: Class A').trim();
+      // Frontend sends labels like "5: EU868" / "0: Class A"; strip numeric prefix.
+      const regionCode = (body?.regionCode || '1: AS923-1').trim().replace(/^\d+\s*:\s*/, '').trim();
+      const deviceClass = (body?.deviceClass || '0: Class A').trim().replace(/^\d+\s*:\s*/, '').trim();
 
       const registeredBy = (
         request?.user?.username ||
@@ -230,11 +231,29 @@ export class RdTestingAdapterController {
                 );
                 if (dpRes.ok) {
                   const dpData: any = await dpRes.json();
-                  const list = Array.isArray(dpData?.result) ? dpData.result : [];
-                  const matched = list.find((p: any) =>
-                    String(p.name || '').toUpperCase().includes(regionCode.toUpperCase()),
-                  ) || list[0];
-                  if (matched) deviceProfileId = matched.id;
+                  const profiles = Array.isArray(dpData?.result) ? dpData.result : [];
+                  const normalizeRegion = (value: unknown) => String(value || '').toUpperCase().replace(/[-_\s]/g, '');
+                  const region = normalizeRegion(regionCode);
+                  const classCode = deviceClass.toUpperCase().replace(/^CLASS[_\s-]?/, '').trim();
+                  const targetClass = ['B', '1'].includes(classCode) ? 'B' : ['C', '2'].includes(classCode) ? 'C' : 'A';
+                  const baseReg = regionCode.trim().toUpperCase();
+                  const nameTargets = Array.from(new Set([`${baseReg}_${targetClass}`, `${baseReg}-${targetClass}`, `${baseReg} ${targetClass}`, `${baseReg}_CLASS_${targetClass}`]));
+                  const isTenantOk = (p: any) => !p.tenantId || !tenantId ||
+                    String(p.tenantId).trim().toLowerCase() === String(tenantId).trim().toLowerCase();
+                  const nameMatches = profiles.filter((p: any) =>
+                    String(p.id || '').trim() && isTenantOk(p) &&
+                    nameTargets.some((t) => String(p.name || '').toUpperCase().includes(t)),
+                  );
+                  const matched = nameMatches.find((p: any) => nameTargets.includes(String(p.name || '').trim().toUpperCase())) || nameMatches[0] ||
+                    profiles.find((p: any) => {
+                      if (!String(p.id || '').trim() || !isTenantOk(p)) return false;
+                      const pr = normalizeRegion(p.region);
+                      return pr === region || (pr.replace(/[^A-Z0-9]/g, '').startsWith(region.replace(/[^A-Z0-9]/g, '').replace(/-\d+$/, '')));
+                    });
+                  if (!matched) {
+                    throw new BadRequestException(`Không tìm thấy Device Profile cho region ${regionCode} class ${targetClass} trên Network Server`);
+                  }
+                  deviceProfileId = matched.id;
                 }
               }
 
@@ -292,7 +311,7 @@ export class RdTestingAdapterController {
               networkRegistrationResult = { status: 'ERROR', message: err.message };
             }
         if (!['SUCCESS', 'ALREADY_EXISTS'].includes(networkRegistrationResult.status)) {
-          throw new BadRequestException('Đăng ký Network Server thất bại');
+          throw new BadRequestException(networkRegistrationResult.message || 'Đăng ký Network Server thất bại');
         }
       } else if (connectivity === 'Sigfox') {
         networkRegistrationResult = {
