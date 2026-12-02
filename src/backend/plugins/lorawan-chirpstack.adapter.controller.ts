@@ -40,46 +40,12 @@ export class LorawanChirpstackAdapterController implements OnModuleInit {
   }
 
   private initPlugin() {
-    try {
-      // 1. Try external candidate paths (if mounted in container or development)
-      const candidatePaths = [
-        path.resolve(process.cwd(), '../itest-plugins/plugins/lorawan-chirpstack/backend/dist/index.js'),
-        path.resolve(process.cwd(), 'plugins/lorawan-chirpstack/backend/dist/index.js'),
-        path.resolve(process.cwd(), '../plugins/lorawan-chirpstack/backend/dist/index.js'),
-        path.resolve(__dirname, '../../../../../itest-plugins/plugins/lorawan-chirpstack/backend/dist/index.js'),
-      ];
-
-      let entryFile: string | null = null;
-      for (const p of candidatePaths) {
-        if (fs.existsSync(p)) {
-          entryFile = p;
-          break;
-        }
-      }
-
-      if (entryFile) {
-        this.logger.log(`Found external lorawan-chirpstack backend runtime at: ${entryFile}`);
-        const mod = require(entryFile);
-        const ExternalPlugin = mod.default || mod.ChirpStackPlugin;
-        if (ExternalPlugin) {
-          this.pluginInstance = new ExternalPlugin();
-          this.controllerInstance = this.pluginInstance.getController();
-          this.logger.log('Successfully initialized external ChirpStackPlugin runtime');
-          return;
-        }
-      }
-
-      // 2. Fallback to embedded internal core (always packaged & compiled into itest-system)
+      // Use embedded core: it persists Network Servers and reads real devices from ChirpStack.
+      // The external plugin build is seeded demo data and has no DB repository hook.
       this.logger.log('Initializing embedded internal LoRaWAN ChirpStack core runtime...');
       this.pluginInstance = new ChirpStackPlugin();
       this.controllerInstance = this.pluginInstance.getController();
       this.logger.log('Embedded LoRaWAN ChirpStack core runtime initialized successfully');
-    } catch (err: any) {
-      this.logger.error(`Failed to initialize ChirpStackPlugin runtime: ${err.message}`, err.stack);
-      // Ensure fallback is initialized even if external require throws
-      this.pluginInstance = new ChirpStackPlugin();
-      this.controllerInstance = this.pluginInstance.getController();
-    }
   }
 
   private getController() {

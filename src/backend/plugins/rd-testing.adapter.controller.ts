@@ -9,6 +9,7 @@ import {
   Param,
   BadRequestException,
   BadGatewayException,
+  HttpException,
   NotFoundException,
   Logger,
   Req,
@@ -345,17 +346,41 @@ export class RdTestingAdapterController {
                 }).catch(() => null);
               }
 
+              let createErrorBody = '';
+              if (!createRes.ok && createRes.status !== 409) {
+                createErrorBody = (await createRes.text().catch(() => '')).slice(0, 1000);
+              }
+              let createErrorData: any = createErrorBody || undefined;
+              try {
+                if (createErrorBody) createErrorData = JSON.parse(createErrorBody);
+              } catch { /* keep raw text */ }
+
               networkRegistrationResult = {
                 status: createRes.ok ? 'SUCCESS' : createRes.status === 409 ? 'ALREADY_EXISTS' : 'FAILED',
                 httpStatus: createRes.status,
                 server: serverRecord.name,
+                ...(createErrorBody ? { errorBody: createErrorBody } : {}),
               };
+              if (networkRegistrationResult.status === 'FAILED') {
+                const remoteMessage = typeof createErrorData === 'object' && createErrorData
+                  ? (createErrorData.message || createErrorData.error)
+                  : createErrorData;
+                networkRegistrationResult.message = remoteMessage
+                  ? `ChirpStack HTTP ${createRes.status}: ${String(remoteMessage)}`
+                  : `ChirpStack trả HTTP ${createRes.status}: ${createErrorBody || '(không có body)'}`;
+              }
             } catch (err: any) {
               this.logger.warn(`Network server registration failed: ${err.message}`);
               networkRegistrationResult = { status: 'ERROR', message: err.message };
             }
         if (!['SUCCESS', 'ALREADY_EXISTS'].includes(networkRegistrationResult.status)) {
-          throw new BadRequestException(networkRegistrationResult.message || 'Đăng ký Network Server thất bại');
+          throw new HttpException(
+            {
+              message: networkRegistrationResult.message || 'Đăng ký Network Server thất bại',
+              networkRegistrationResult,
+            },
+            Number(networkRegistrationResult.httpStatus) || 400,
+          );
         }
       } else if (connectivity === 'Sigfox') {
         networkRegistrationResult = {
@@ -409,6 +434,7 @@ export class RdTestingAdapterController {
       };
     } catch (err: any) {
       this.logger.error(`Error in registerDeviceFlow: ${err.message}`);
+      if (err instanceof HttpException) throw err;
       throw new BadRequestException(err.message || 'Lỗi đăng ký thiết bị R&D');
     }
   }

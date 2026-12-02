@@ -204,8 +204,9 @@ export class ChirpStackApiClient {
    */
   async listDevices(server: ChirpStackNetworkServer, applicationId?: string): Promise<ChirpStackDevice[]> {
     try {
-      const appId = applicationId || '';
-      const url = this.cleanUrl(server.apiUrl, `/api/devices?limit=100&applicationId=${encodeURIComponent(appId)}`);
+      const appId = applicationId || server.applicationId || '';
+      const query = appId ? `&applicationId=${encodeURIComponent(appId)}` : '';
+      const url = this.cleanUrl(server.apiUrl, `/api/devices?limit=100${query}`);
       const res = await this.safeFetch(url, {
         method: 'GET',
         headers: this.getHeaders(server.apiToken),
