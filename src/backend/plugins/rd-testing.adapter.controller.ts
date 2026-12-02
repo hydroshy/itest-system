@@ -393,6 +393,7 @@ export class RdTestingAdapterController {
       const selectSql = `
         SELECT id, f_port as "fPort", f_cnt as "fCnt", raw_payload as "rawPayload",
                COALESCE(decoded_payload, '{}'::jsonb) as "decodedPayload", rssi, snr,
+               COALESCE(frequency, ROUND((rf_info->>'frequency')::numeric / 1000000, 3)) AS "frequency",
                created_at as "createdAt"
         FROM devices.device_packets
         WHERE ${where}
