@@ -8,6 +8,7 @@ import {
   Query,
   Param,
   BadRequestException,
+  BadGatewayException,
   NotFoundException,
   Logger,
   Req,
@@ -158,10 +159,53 @@ export class RdTestingAdapterController {
     if (!device) {
       throw new NotFoundException(`R&D Testing Device with ID '${id}' not found`);
     }
+
+    let networkDeleted = false;
+    let networkMessage = '';
+    if (device.connectivity === 'LoRaWAN' && device.serverId && device.devEui) {
+      const serverRepo = this.databaseService.getRepositoryForTable('network_servers', ChirpstackNetworkServerEntity);
+      const server = await serverRepo.findOne({ where: { id: device.serverId } });
+      if (!server?.apiUrl || !server.apiToken) {
+        throw new BadRequestException('Network Server không còn cấu hình, không thể xóa thiết bị');
+      }
+      const cleanDevEui = String(device.devEui).replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+      if (!cleanDevEui) {
+        throw new BadRequestException('DevEUI thiết bị không hợp lệ, không thể xóa trên Network Server');
+      }
+      const serverUrl = server.apiUrl.replace(/\/+$/, '');
+      const headers = {
+        Accept: 'application/json',
+        Authorization: `Bearer ${server.apiToken}`,
+        'Grpc-Metadata-Authorization': `Bearer ${server.apiToken}`,
+      };
+      let res: Response;
+      try {
+        res = await fetch(`${serverUrl}/api/devices/${cleanDevEui}`, {
+          method: 'DELETE',
+          headers,
+          signal: AbortSignal.timeout(8000),
+        });
+      } catch (err: any) {
+        throw new BadGatewayException(`Không thể kết nối Network Server để xóa thiết bị: ${err?.message || err}`);
+      }
+      const body = (await res.text().catch(() => '')).slice(0, 300);
+      if (res.status === 404) {
+        networkMessage = `Thiết bị không tồn tại trên Network Server (HTTP 404)${body ? `: ${body}` : ''}`;
+      } else if (res.status === 200 || res.status === 204) {
+        networkDeleted = true;
+        networkMessage = `Đã xóa thiết bị trên Network Server (HTTP ${res.status})`;
+      } else {
+        throw new BadGatewayException(
+          `Xóa thiết bị trên Network Server thất bại (HTTP ${res.status})${body ? `: ${body}` : ''}`,
+        );
+      }
+    }
+
     await repo.delete(id);
     return {
       success: true,
-      message: `Đã xóa thiết bị R&D ID: ${id}`,
+      networkDeleted,
+      message: `Đã xóa thiết bị R&D ID: ${id}${networkMessage ? `. ${networkMessage}` : ''}`,
     };
   }
 
