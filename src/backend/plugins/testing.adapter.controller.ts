@@ -3694,6 +3694,120 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     };
   }
 
+  // Resolve autocheck rules for a batch. Priority: batch criteria (strongest) -> profile by
+  // item_code/fw_version -> simulation flow template. Normalizes the stored snake_case
+  // function_rules so the same engine used by /autocheck/evaluate can consume them.
+  private normalizeBatchCriteria(raw: any): any {
+    if (!raw || typeof raw !== 'object') return {};
+    const criteria: any = { ...raw };
+    const dut = criteria.dut && typeof criteria.dut === 'object' ? criteria.dut : null;
+    if (Array.isArray(dut?.function_rules) && !criteria.functionRules) criteria.functionRules = dut.function_rules;
+    if (Array.isArray(dut?.rules) && !criteria.rules) criteria.rules = dut.rules;
+    if (Array.isArray(criteria.function_rules) && !criteria.functionRules) criteria.functionRules = criteria.function_rules;
+    return criteria;
+  }
+
+  private async resolveBatchCriteria(batch: any, ds?: any): Promise<any> {
+    const own = this.normalizeBatchCriteria(batch?.auto_check_criteria);
+    const ownRules = (own.functionRules?.length || 0) + (own.rules?.length || 0)
+      + (own.dut?.rules?.length || 0) + (own.comparisons?.length || 0)
+      + (own.average_rules?.length || 0) + (own.measurement_windows?.length || 0);
+    const source = ds || this.databaseService?.getDataSourceForTable?.('device_test_batches');
+    if (ownRules > 0 || !source) return own;
+    try {
+      const profiles = await source.query(
+        `SELECT criteria FROM system_schema.device_autocheck_profiles
+         WHERE LOWER(item_code) = LOWER($1) AND LOWER(fw_version) = LOWER($2)
+         ORDER BY updated_at DESC LIMIT 1`,
+        [batch?.item_code || '', batch?.fw_version || batch?.long_fw || ''],
+      );
+      const profileRows = Array.isArray(profiles) ? profiles : (profiles?.rows || []);
+      if (profileRows?.[0]?.criteria) return { ...this.normalizeBatchCriteria(profileRows[0].criteria), ...own };
+    } catch (_) { /* profile table optional */ }
+    try {
+      const simu = await source.query(
+        `SELECT auto_check_criteria FROM system_schema.simulation_profiles WHERE simu_id = $1 LIMIT 1`,
+        [batch?.simu_id || ''],
+      );
+      const simuRows = Array.isArray(simu) ? simu : (simu?.rows || []);
+      if (simuRows?.[0]?.auto_check_criteria) return { ...this.normalizeBatchCriteria(simuRows[0].auto_check_criteria), ...own };
+    } catch (_) { /* simulation template optional */ }
+    return own;
+  }
+
+  // One verdict function for all batch completion paths. Delegates rule evaluation to the
+  // same engine as POST /autocheck/evaluate (no temp/hum hard-code).
+  private async loadBatchItemPackets(manager: any, item: any, batch: any): Promise<any[]> {
+    const eui = String(item?.dev_eui || '').replace(/[^a-fA-F0-9]/g, '').toLowerCase();
+    if (!eui || !manager?.query) return [];
+    const since = batch?.started_at || new Date(0).toISOString();
+    for (const table of ['devices.device_packets', 'system_schema.device_packets']) {
+      try {
+        const rows = await this.queryBatchTransaction(manager,
+          `SELECT decoded_payload, raw_payload, f_port, f_cnt, rssi, snr, created_at
+           FROM ${table}
+           WHERE LOWER(REPLACE(dev_eui, ':', '')) = $1 AND created_at >= $2::timestamptz
+           ORDER BY created_at ASC`,
+          [eui, since],
+        ).catch(() => []);
+        if (rows?.length) return rows;
+      } catch (_) { /* try next table */ }
+    }
+    return [];
+  }
+
+  private async evaluateBatchItem(item: any, criteria: any, packets: any[], extras: any = {}) {
+
+    const configuredRules = (criteria?.functionRules?.length || 0) + (criteria?.rules?.length || 0)
+
+      + (criteria?.dut?.rules?.length || 0) + (criteria?.comparisons?.length || 0)
+
+      + (criteria?.average_rules?.length || 0) + (criteria?.measurement_windows?.length || 0);
+
+    if (configuredRules === 0) {
+
+      return {
+
+        verdict: 'PASS', ruleResults: [], failedRules: [], reason: 'NO_RULES_CONFIGURED',
+
+        totalRules: 0, passedRules: 0, failedCount: 0,
+
+      };
+
+    }
+
+    const evalResult = await this.evaluateAutoCheck({
+      target: {
+        packets,
+        ...(packets.length ? {} : { serialNumber: item?.serial_number, networkId: item?.dev_eui }),
+        referencePackets: extras.referencePackets || [],
+        multiReferencePackets: extras.multiReferencePackets || {},
+      },
+      criteria,
+    } as any);
+    const data: any = evalResult?.data || {};
+    const ruleResults: any[] = Array.isArray(data.ruleResults) ? data.ruleResults : [];
+    const failedRules = ruleResults.filter((r: any) => !r.passed).map((r: any) => ({
+      rule: r.rule,
+      functionName: r.functionName || null,
+      parameter: r.parameter ?? null,
+      expected: r.expected ?? null,
+      actual: r.actual ?? null,
+      message: r.message || null,
+    }));
+    const hasRules = ruleResults.length > 0;
+    const verdict = !hasRules ? 'PASS' : (failedRules.length > 0 ? 'FAIL' : 'PASS');
+    return {
+      verdict,
+      ruleResults,
+      failedRules,
+      reason: !hasRules ? 'NO_RULES_CONFIGURED' : (failedRules.length > 0 ? 'RULE_FAILED' : 'ALL_RULES_PASSED'),
+      totalRules: ruleResults.length,
+      passedRules: ruleResults.length - failedRules.length,
+      failedCount: failedRules.length,
+    };
+  }
+
   @Post(['api/plugins/testing/autocheck/evaluate', 'api/v1/plugins/testing/autocheck/evaluate'])
   async evaluateAutoCheck(@Body() body: EvaluateAutoCheckDto) {
     const target = body?.target || {};
@@ -6590,15 +6704,21 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         [id],
       ).catch(() => []);
 
+      const criteria = await this.resolveBatchCriteria(batch, manager);
       let allPass = true;
       const finished = new Date();
       for (const item of items) {
         const comp = item.comparison_result || {};
-        const hasRef = Boolean(item.reference_serial_number || item.reference_dev_eui);
-        const hasComparisonMetrics = (comp.temp_delta != null || comp.hum_delta != null);
-        const autoPass = item.verdict !== 'FAIL' && comp.status !== 'FLOW_FAILED' && (item.packets_received || 0) > 0 && (hasComparisonMetrics ? comp.tolerance_pass === true : comp.tolerance_pass !== false);
-
-        let isPass = autoPass;
+        const packets = await this.loadBatchItemPackets(manager, item, batch);
+        const evaluation = await this.evaluateBatchItem(item, criteria, packets, {
+          referencePackets: await this.loadBatchItemPackets(manager, {
+            serial_number: item.reference_serial_number,
+            dev_eui: item.reference_dev_eui,
+          }, batch),
+        });
+        item.rule_results = evaluation.ruleResults;
+        item.failed_rules = evaluation.failedRules;
+        let isPass = evaluation.verdict === 'PASS';
         if (body?.classifications) {
           const directVerdict = body.classifications[item.id] ||
             (item.serial_number && body.classifications[item.serial_number]) ||
@@ -6631,9 +6751,12 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           SET status = $2, verdict = $2,
               avg_cycle = COALESCE($3, avg_cycle),
               avg_rssi = COALESCE($4, avg_rssi),
-              avg_snr = COALESCE($5, avg_snr)
+              avg_snr = COALESCE($5, avg_snr),
+              comparison_result = COALESCE(comparison_result, '{}'::jsonb)
+                || jsonb_build_object('rule_results', $6::jsonb, 'failed_rules', $7::jsonb, 'autocheck_reason', $8::text)
           WHERE id = $1
-        `, [item.id, itemVerdict, avgCycle, avgRssi, avgSnr]).catch(async () => {
+        `, [item.id, itemVerdict, avgCycle, avgRssi, avgSnr,
+            JSON.stringify(item.rule_results || []), JSON.stringify(item.failed_rules || []), evaluation.reason]).catch(async () => {
           await this.queryBatchTransaction(manager, `
             UPDATE system_schema.device_test_batch_items
             SET status = $2, verdict = $2
@@ -7742,6 +7865,12 @@ export class TestingAdapterController implements OnApplicationBootstrap {
             avgSnr = +(snrList.reduce((acc, v) => acc + v, 0) / snrList.length).toFixed(1);
           }
 
+          const liveCriteria = await this.resolveBatchCriteria(batch, ds);
+          const liveEvaluation = await this.evaluateBatchItem(item, liveCriteria, dutPackets, {
+            referencePackets: refPackets,
+            multiReferencePackets: referenceDevices.length ? { [item.reference_serial_number || item.reference_dev_eui || 'reference']: refPackets } : {},
+          });
+
           comparison = {
             dut_packets: dutTimeline,
             reference_packets: packetTimeline(refPackets),
@@ -7762,6 +7891,10 @@ export class TestingAdapterController implements OnApplicationBootstrap {
             hum_delta: humDelta,
             hum_pass: humDelta != null ? humDelta <= 5.0 : (hasRef ? null : true),
             tolerance_pass: tolerancePass,
+            rule_results: liveEvaluation.ruleResults,
+            failed_rules: liveEvaluation.failedRules,
+            autocheck_verdict: liveEvaluation.verdict,
+            autocheck_reason: liveEvaluation.reason,
             rssi: latestDut?.rssi ?? null,
             snr: latestDut?.snr ?? null,
             last_packet_at: latestDut?.created_at ?? null,
@@ -7843,12 +7976,14 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         }
 
         if (remainingSeconds === 0) {
+          const criteria = await this.resolveBatchCriteria(batch, ds);
           let allPass = true;
           const finished = new Date();
           for (const item of items) {
             const comp = item.comparison_result || {};
-            const hasRef = Boolean(item.reference_serial_number || item.reference_dev_eui);
-            const isPass = item.verdict !== 'FAIL' && comp.status !== 'FLOW_FAILED' && (item.packets_received || 0) > 0 && (hasRef ? comp.tolerance_pass === true : comp.tolerance_pass !== false);
+            const packets = await this.loadBatchItemPackets(ds, item, batch);
+            const evaluation = await this.evaluateBatchItem(item, criteria, packets);
+            const isPass = evaluation.verdict === 'PASS';
             if (!isPass) allPass = false;
             const itemVerdict = isPass ? 'PASS' : 'FAIL';
             item.status = itemVerdict;
@@ -7856,9 +7991,12 @@ export class TestingAdapterController implements OnApplicationBootstrap {
 
             await this.queryBatchTransaction(ds, `
               UPDATE system_schema.device_test_batch_items
-              SET status = $2, verdict = $2
+              SET status = $2, verdict = $2,
+                  comparison_result = COALESCE(comparison_result, '{}'::jsonb)
+                    || jsonb_build_object('rule_results', $3::jsonb, 'failed_rules', $4::jsonb, 'autocheck_reason', $5::text)
               WHERE id = $1
-            `, [item.id, itemVerdict]).catch(() => {});
+            `, [item.id, itemVerdict,
+                JSON.stringify(evaluation.ruleResults), JSON.stringify(evaluation.failedRules), evaluation.reason]).catch(() => {});
 
             // Sync to traceability_manager.traceability_device with SO, WA, and tester name
             try {
