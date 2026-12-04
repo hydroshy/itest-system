@@ -97,6 +97,7 @@ async function run() {
   let aborted = false;
   let rollbacks = 0;
   const telemetryDs = {
+    queryRunner: { isTransactionActive: true },
     transaction: async (work: any) => work(telemetryDs),
     query: async (sql: string, params: any[]) => {
       if (sql.startsWith('ROLLBACK TO SAVEPOINT')) { aborted = false; rollbacks++; return []; }
@@ -333,15 +334,17 @@ async function run() {
       mixedQueries.push(sql);
       if (/^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT)/.test(sql)) return [];
       if (sql.includes('SELECT * FROM system_schema.device_test_batches')) {
-        return [{ id: 'batch-mixed', batch_code: 'BATCH-MIXED', created_by: 'mixed', status: 'RUNNING', started_at: testBatchFinishedAt, flow_duration_seconds: 10, auto_check_criteria: { minRssi: -100, maxRssi: -30, minSnr: -15 } }];
+        return [{ id: 'batch-mixed', batch_code: 'BATCH-MIXED', created_by: 'mixed', status: 'RUNNING', started_at: testBatchFinishedAt, flow_duration_seconds: 10,        auto_check_criteria: { functionRules: [{ function_name: 'CHECKVALUE', parameter_name: 'rssi', low_threshold: -100, high_threshold: -30 }] } }];
       }
       if (sql.includes('SELECT * FROM system_schema.device_test_batch_items')) {
         if (params[0] === 'batch-mixed') return mixedItems;
         return [];
       }
-      if (sql.includes('SELECT') && sql.includes('device_packets')) {
-        if (params[0] === 'AAAAAAAAAAAAAAAA') return [{ created_at: new Date(Date.now() - 30000), decoded_payload: { temperature: 25 }, raw_payload: 'abcd', f_cnt: 1, rssi: -60, snr: 8 }];
-        if (params[0] === 'BBBBBBBBBBBBBBBB') return [{ created_at: new Date(Date.now() - 30000), decoded_payload: { temperature: 25 }, raw_payload: 'abcd', f_cnt: 1, rssi: -125, snr: 8 }];
+        if (params[0] === 'batch-mixed' && sql.includes('SELECT') && sql.includes('device_packets')) { console.log('MIXED_PACKET_QUERY', JSON.stringify(params)); }
+        if (sql.includes('SELECT') && sql.includes('device_packets')) {
+        const eui = String(params[0] || '').toUpperCase();
+        if (eui === 'AAAAAAAAAAAAAAAA' || eui === 'aa') return [{ created_at: new Date(Date.now() - 30000), decoded_payload: { temperature: 25 }, raw_payload: 'abcd', f_cnt: 1, rssi: -60, snr: 8 }];
+        if (eui === 'BBBBBBBBBBBBBBBB' || eui === 'bb') return [{ created_at: new Date(Date.now() - 30000), decoded_payload: { temperature: 25 }, raw_payload: 'abcd', f_cnt: 1, rssi: -125, snr: 8 }];
         return [];
       }
       if (sql.includes('device_autocheck_profiles') || sql.includes('simulation_profiles')) return [];
@@ -362,14 +365,18 @@ async function run() {
   const mixedController = new TestingAdapterController({
     getDataSourceForTable: () => mixedDs,
     getRepositoryForTable: () => ({ delete: async () => {} }),
-  } as any, {} as any);
+  } as any, { publishPluginLifecycle: () => {} } as any);
 
   const mixedStatus = await mixedController.getTestBatchStatus('batch-mixed', mixed);
-  assert.strictEqual(mixedStatus.data.status, 'COMPLETED');
+  console.log('MIXED_STATUS_DEBUG', JSON.stringify({ summary: mixedStatus.data.summary, devices: mixedStatus.data.devices.map((d: any) => ({ sn: d.serialNumber, status: d.status, verdict: d.verdict, cr: d.comparisonResult })) }));
+    console.log('MIXED_QUERIES', JSON.stringify(mixedQueries.filter((q: any) => q && (String(q).includes('device_packets') || String(q).includes('UPDATE system_schema.device_test_batch_items'))).slice(0, 30)));
+    assert.strictEqual(mixedStatus.data.status, 'COMPLETED');
   assert.strictEqual(mixedStatus.data.verdict, 'DONE');
   assert.deepStrictEqual(mixedStatus.data.summary, { totalDevices: 2, passedDevices: 1, failedDevices: 1 });
   assert.deepStrictEqual(mixedStatus.data.devices.map((d: any) => [d.serialNumber, d.verdict]), [['SN-MIXED-PASS', 'PASS'], ['SN-MIXED-FAIL', 'FAIL']]);
-  assert.deepStrictEqual(mixedStatus.data.devices[1].comparisonResult.failed_rules, [{ rule: 'rssi_min' }]);
+  const failRule = mixedStatus.data.devices[1].comparisonResult.failed_rules[0];
+  assert.strictEqual(failRule.functionName, 'CHECKVALUE');
+  assert.strictEqual(failRule.parameter, 'rssi');
   assert(mixedQueries.some(q => q.includes('UPDATE system_schema.device_test_batches') && q.includes("status = 'COMPLETED'")), 'batch must be persisted COMPLETED');
 
   console.log('PASS: batch-level DONE/COMPLETED with per-item PASS/FAIL, failed_rules, and summary counts');

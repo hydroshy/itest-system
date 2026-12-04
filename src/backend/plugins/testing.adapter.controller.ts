@@ -3711,6 +3711,10 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       if (!normalized.uplink_parameter && !normalized.uplinkParameter) {
         normalized.uplink_parameter = r.parameter_name ?? r.parameter ?? r.field;
       }
+      // Keep canonical key too: shared evaluateAutoCheck reads parameter_name directly.
+      if (!normalized.parameter_name && normalized.uplink_parameter) {
+        normalized.parameter_name = normalized.uplink_parameter;
+      }
       if (!normalized.function_name && !normalized.functionName && !normalized.func) {
         normalized.function_name = r.funcName ?? r.function_name;
       }
@@ -3722,8 +3726,8 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       : [];
     const dutFieldRules = Array.isArray(dut?.rules)
       ? dut.rules.filter((r: any) => !r || !(r.funcName || r.function_name || r.func || r.functionName))
-      : dut.rules;
-    if (dutFieldRules !== dut?.rules) dut.rules = dutFieldRules;
+      : null;
+    if (dut && dutFieldRules) dut.rules = dutFieldRules;
 
     const hasFunctionRules = Array.isArray(criteria.functionRules) && criteria.functionRules.length > 0;
     const functionRules = hasFunctionRules
@@ -3772,10 +3776,14 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     const eui = String(item?.dev_eui || '').replace(/[^a-fA-F0-9]/g, '').toLowerCase();
     if (!eui || !manager?.query) return [];
     const since = batch?.started_at || new Date(0).toISOString();
+    // An EntityManager from an active transaction exposes queryRunner.isTransactionActive.
+    // A bare DataSource does not: use plain queries there (SAVEPOINT would abort batch_query).
+    const inTx = !!manager?.queryRunner?.isTransactionActive;
+    let savepoint = 0;
     for (const table of ['devices.device_packets', 'system_schema.device_packets']) {
+      const sp = `batch_packet_${++savepoint}`;
       try {
-        // Plain DataSource (live status path) has no transaction, so SAVEPOINT fails here.
-        // These are read-only selects; call query directly and let the next table be tried.
+        if (inTx) await manager.query(`SAVEPOINT ${sp}`);
         const rows = await manager.query(
           `SELECT decoded_payload, raw_payload, f_port, f_cnt, rssi, snr, created_at
            FROM ${table}
@@ -3783,9 +3791,21 @@ export class TestingAdapterController implements OnApplicationBootstrap {
            ORDER BY created_at ASC`,
           [eui, since],
         );
+        if (inTx) await manager.query(`RELEASE SAVEPOINT ${sp}`);
         const list = Array.isArray(rows) ? rows : (rows?.rows || []);
         if (list.length) return list;
-      } catch (_) { /* try next table */ }
+      } catch (_) {
+        // Failed SELECT inside a transaction aborts it until rolled back to the savepoint.
+        // Without this, fallback and all later writes in the same transaction fail.
+        if (inTx) {
+          try {
+            await manager.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+            await manager.query(`RELEASE SAVEPOINT ${sp}`);
+          } catch (rollbackError: any) {
+            this.logger.warn(`Packet fallback savepoint rollback failed: ${rollbackError.message}`);
+          }
+        }
+      }
     }
     return [];
   }
