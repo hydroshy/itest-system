@@ -5,6 +5,7 @@ import { TestingAdapterController } from '../src/backend/plugins/testing.adapter
 async function run() {
   const owner = { user: { username: 'alice' } };
   const other = { user: { username: 'bob' } };
+  const mixed = { user: { username: 'mixed' } };
   const batches = [
     { id: 'a1', batch_code: 'A1', created_by: 'Alice', status: 'RUNNING' },
     { id: 'a2', batch_code: 'A2', created_by: 'alice', status: 'RUNNING' },
@@ -297,7 +298,8 @@ async function run() {
   const completionStatus = await completionController.getTestBatchStatus('batch-finish', owner);
   assert.strictEqual(completionStatus.success, true);
   assert.strictEqual(completionStatus.data.status, 'COMPLETED');
-  assert.strictEqual(completionStatus.data.verdict, 'PASS');
+  assert.strictEqual(completionStatus.data.verdict, 'DONE');
+  assert.deepStrictEqual(completionStatus.data.summary, { totalDevices: 1, passedDevices: 1, failedDevices: 0 });
 
   // Verify traceability device was upserted
   const hasTraceabilityInsert = completionQueries.some(q =>
@@ -311,7 +313,66 @@ async function run() {
   );
   assert(hasDeviceDelete, 'Must auto-delete tested DUT from system_schema.device_test_registrations upon batch completion');
 
-  console.log('PASS: owned batches, cancellation, restart conflict, timestamped DUT/reference packet archive, no historical fallback, user scoping, and completion auto-delete with traceability push');
+  // --- TEST: Mixed batch (1 PASS + 1 FAIL) => batch DONE/COMPLETED, item verdicts per device ---
+  const mixedItems: any[] = [
+    {
+      id: 'mixed-item-pass', batch_id: 'batch-mixed', serial_number: 'SN-MIXED-PASS', dev_eui: 'AAAAAAAAAAAAAAAA',
+      packets_received: 1,
+      comparison_result: { rule_results: [{ rule: 'rssi_min', passed: true }], failed_rules: [], dut: { rules: [] } },
+    },
+    {
+      id: 'mixed-item-fail', batch_id: 'batch-mixed', serial_number: 'SN-MIXED-FAIL', dev_eui: 'BBBBBBBBBBBBBBBB',
+      packets_received: 1,
+      comparison_result: { rule_results: [{ rule: 'rssi_min', passed: false }], failed_rules: [{ rule: 'rssi_min' }], dut: { rules: [] } },
+    },
+  ];
+  const mixedQueries: string[] = [];
+  const mixedDs = {
+    transaction: async (work: any) => work(mixedDs),
+    query: async (sql: string, params: any[] = []) => {
+      mixedQueries.push(sql);
+      if (/^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT)/.test(sql)) return [];
+      if (sql.includes('SELECT * FROM system_schema.device_test_batches')) {
+        return [{ id: 'batch-mixed', batch_code: 'BATCH-MIXED', created_by: 'mixed', status: 'RUNNING', started_at: testBatchFinishedAt, flow_duration_seconds: 10, auto_check_criteria: { minRssi: -100, maxRssi: -30, minSnr: -15 } }];
+      }
+      if (sql.includes('SELECT * FROM system_schema.device_test_batch_items')) {
+        if (params[0] === 'batch-mixed') return mixedItems;
+        return [];
+      }
+      if (sql.includes('SELECT') && sql.includes('device_packets')) {
+        if (params[0] === 'AAAAAAAAAAAAAAAA') return [{ created_at: new Date(Date.now() - 30000), decoded_payload: { temperature: 25 }, raw_payload: 'abcd', f_cnt: 1, rssi: -60, snr: 8 }];
+        if (params[0] === 'BBBBBBBBBBBBBBBB') return [{ created_at: new Date(Date.now() - 30000), decoded_payload: { temperature: 25 }, raw_payload: 'abcd', f_cnt: 1, rssi: -125, snr: 8 }];
+        return [];
+      }
+      if (sql.includes('device_autocheck_profiles') || sql.includes('simulation_profiles')) return [];
+      if (sql.includes('so_test_batches')) return [];
+      if (sql.includes('SELECT id FROM traceability_manager.traceability_so')) return [{ id: 'so-mixed' }];
+      if (sql.includes('INSERT INTO traceability_manager.traceability_device') || sql.includes('UPDATE traceability_manager.traceability_device')) return [{ id: 'trace-mixed' }];
+      if (sql.includes('UPDATE system_schema.device_test_batches')) {
+        assert(sql.includes("verdict = $2"), 'batch update must write verdict');
+        assert.strictEqual(params[1], 'DONE', 'batch-level verdict must be DONE even with a failed device');
+      }
+      if (sql.includes('UPDATE system_schema.device_test_batch_items') && params[1]) {
+        const item = mixedItems.find(i => i.id === params[0]);
+        if (item) { item.verdict = params[1]; item.status = params[1]; }
+      }
+      return [];
+    },
+  };
+  const mixedController = new TestingAdapterController({
+    getDataSourceForTable: () => mixedDs,
+    getRepositoryForTable: () => ({ delete: async () => {} }),
+  } as any, {} as any);
+
+  const mixedStatus = await mixedController.getTestBatchStatus('batch-mixed', mixed);
+  assert.strictEqual(mixedStatus.data.status, 'COMPLETED');
+  assert.strictEqual(mixedStatus.data.verdict, 'DONE');
+  assert.deepStrictEqual(mixedStatus.data.summary, { totalDevices: 2, passedDevices: 1, failedDevices: 1 });
+  assert.deepStrictEqual(mixedStatus.data.devices.map((d: any) => [d.serialNumber, d.verdict]), [['SN-MIXED-PASS', 'PASS'], ['SN-MIXED-FAIL', 'FAIL']]);
+  assert.deepStrictEqual(mixedStatus.data.devices[1].comparisonResult.failed_rules, [{ rule: 'rssi_min' }]);
+  assert(mixedQueries.some(q => q.includes('UPDATE system_schema.device_test_batches') && q.includes("status = 'COMPLETED'")), 'batch must be persisted COMPLETED');
+
+  console.log('PASS: batch-level DONE/COMPLETED with per-item PASS/FAIL, failed_rules, and summary counts');
 }
 
 run().catch(error => { console.error(error); process.exitCode = 1; });

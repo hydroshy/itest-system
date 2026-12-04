@@ -3700,10 +3700,41 @@ export class TestingAdapterController implements OnApplicationBootstrap {
   private normalizeBatchCriteria(raw: any): any {
     if (!raw || typeof raw !== 'object') return {};
     const criteria: any = { ...raw };
-    const dut = criteria.dut && typeof criteria.dut === 'object' ? criteria.dut : null;
-    if (Array.isArray(dut?.function_rules) && !criteria.functionRules) criteria.functionRules = dut.function_rules;
+    const dut = criteria.dut && typeof criteria.dut === 'object' ? { ...criteria.dut } : null;
+    if (dut) criteria.dut = dut;
+
+    // Tool criteria store threshold rules as function_rules keyed by parameter_name.
+    // /autocheck/evaluate expects functionRules with uplink_parameter/uplinkParameter.
+    const normalizeFunctionRule = (r: any) => {
+      if (!r || typeof r !== 'object') return r;
+      const normalized = { ...r };
+      if (!normalized.uplink_parameter && !normalized.uplinkParameter) {
+        normalized.uplink_parameter = r.parameter_name ?? r.parameter ?? r.field;
+      }
+      if (!normalized.function_name && !normalized.functionName && !normalized.func) {
+        normalized.function_name = r.funcName ?? r.function_name;
+      }
+      return normalized;
+    };
+
+    const funcFromRules = Array.isArray(dut?.rules)
+      ? dut.rules.filter((r: any) => r && (r.funcName || r.function_name || r.func || r.functionName))
+      : [];
+    const dutFieldRules = Array.isArray(dut?.rules)
+      ? dut.rules.filter((r: any) => !r || !(r.funcName || r.function_name || r.func || r.functionName))
+      : dut.rules;
+    if (dutFieldRules !== dut?.rules) dut.rules = dutFieldRules;
+
+    const hasFunctionRules = Array.isArray(criteria.functionRules) && criteria.functionRules.length > 0;
+    const functionRules = hasFunctionRules
+      ? criteria.functionRules
+      : [
+          ...(Array.isArray(criteria.function_rules) ? criteria.function_rules : []),
+          ...(Array.isArray(dut?.function_rules) ? dut.function_rules : []),
+          ...funcFromRules,
+        ];
+    if (functionRules.length > 0) criteria.functionRules = functionRules.map(normalizeFunctionRule);
     if (Array.isArray(dut?.rules) && !criteria.rules) criteria.rules = dut.rules;
-    if (Array.isArray(criteria.function_rules) && !criteria.functionRules) criteria.functionRules = criteria.function_rules;
     return criteria;
   }
 
@@ -3743,14 +3774,17 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     const since = batch?.started_at || new Date(0).toISOString();
     for (const table of ['devices.device_packets', 'system_schema.device_packets']) {
       try {
-        const rows = await this.queryBatchTransaction(manager,
+        // Plain DataSource (live status path) has no transaction, so SAVEPOINT fails here.
+        // These are read-only selects; call query directly and let the next table be tried.
+        const rows = await manager.query(
           `SELECT decoded_payload, raw_payload, f_port, f_cnt, rssi, snr, created_at
            FROM ${table}
            WHERE LOWER(REPLACE(dev_eui, ':', '')) = $1 AND created_at >= $2::timestamptz
            ORDER BY created_at ASC`,
           [eui, since],
-        ).catch(() => []);
-        if (rows?.length) return rows;
+        );
+        const list = Array.isArray(rows) ? rows : (rows?.rows || []);
+        if (list.length) return list;
       } catch (_) { /* try next table */ }
     }
     return [];
@@ -3821,6 +3855,12 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         }
       } catch (_) {}
     }
+    criteria = this.normalizeBatchCriteria(criteria);
+
+    // Profile rules live under dut.rules but can carry FUNC_AUTOCHECK function names
+    // (funcName/function_name + lowThreshold/highThreshold). normalizeBatchCriteria already
+    // routes those into criteria.functionRules and strips them from dut.rules, so no extra
+    // mapping here (doing it twice double-counts every rule).
 
     const minRssi = criteria.minRssi ?? -120;
     const maxRssi = criteria.maxRssi ?? -30;
@@ -4238,7 +4278,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
 
         for (const fRule of functionRules) {
           const fnName = (fRule.function_name || fRule.functionName || fRule.func || '').toUpperCase().trim();
-          const paramKey = fRule.uplink_parameter || fRule.uplinkParameter || fRule.field || fRule.parameter;
+          const paramKey = fRule.uplink_parameter || fRule.uplinkParameter || fRule.parameter_name || fRule.field || fRule.parameter;
           const lowThreshold = fRule.low_threshold !== undefined ? Number(fRule.low_threshold) : (fRule.lowThreshold !== undefined ? Number(fRule.lowThreshold) : -Infinity);
           const highThreshold = fRule.high_threshold !== undefined ? Number(fRule.high_threshold) : (fRule.highThreshold !== undefined ? Number(fRule.highThreshold) : Infinity);
 
@@ -6933,7 +6973,8 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         }
       }
 
-      const finalVerdict = allPass ? 'PASS' : 'FAIL';
+      // Batch-level verdict is a completion marker only. Per-device PASS/FAIL stays on items.
+      const finalVerdict = 'DONE';
       const started = batch.started_at ? new Date(batch.started_at).getTime() : Date.now();
       const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
       await manager.query(`
@@ -8215,7 +8256,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
             }
           }
 
-          const finalVerdict = allPass ? 'PASS' : 'FAIL';
+          const finalVerdict = 'DONE';
           await this.queryBatchTransaction(ds, `
             UPDATE system_schema.device_test_batches
             SET status = 'COMPLETED', verdict = $2, finished_at = $3, duration_seconds = $4, updated_at = $3
@@ -8256,6 +8297,11 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           soNumber: resolvedSoNumber,
           status: batch.status,
           verdict: batch.verdict,
+          summary: {
+            totalDevices: items.length,
+            passedDevices: items.filter((i: any) => i.verdict === 'PASS' || i.status === 'PASS').length,
+            failedDevices: items.filter((i: any) => i.verdict === 'FAIL' || i.status === 'FAIL').length,
+          },
           flowDurationSeconds: flowDuration,
           elapsedSeconds,
           remainingSeconds,
