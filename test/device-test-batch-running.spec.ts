@@ -340,7 +340,6 @@ async function run() {
         if (params[0] === 'batch-mixed') return mixedItems;
         return [];
       }
-        if (params[0] === 'batch-mixed' && sql.includes('SELECT') && sql.includes('device_packets')) { console.log('MIXED_PACKET_QUERY', JSON.stringify(params)); }
         if (sql.includes('SELECT') && sql.includes('device_packets')) {
         const eui = String(params[0] || '').toUpperCase();
         if (eui === 'AAAAAAAAAAAAAAAA' || eui === 'aa') return [{ created_at: new Date(Date.now() - 30000), decoded_payload: { temperature: 25 }, raw_payload: 'abcd', f_cnt: 1, rssi: -60, snr: 8 }];
@@ -368,9 +367,7 @@ async function run() {
   } as any, { publishPluginLifecycle: () => {} } as any);
 
   const mixedStatus = await mixedController.getTestBatchStatus('batch-mixed', mixed);
-  console.log('MIXED_STATUS_DEBUG', JSON.stringify({ summary: mixedStatus.data.summary, devices: mixedStatus.data.devices.map((d: any) => ({ sn: d.serialNumber, status: d.status, verdict: d.verdict, cr: d.comparisonResult })) }));
-    console.log('MIXED_QUERIES', JSON.stringify(mixedQueries.filter((q: any) => q && (String(q).includes('device_packets') || String(q).includes('UPDATE system_schema.device_test_batch_items'))).slice(0, 30)));
-    assert.strictEqual(mixedStatus.data.status, 'COMPLETED');
+  assert.strictEqual(mixedStatus.data.status, 'COMPLETED');
   assert.strictEqual(mixedStatus.data.verdict, 'DONE');
   assert.deepStrictEqual(mixedStatus.data.summary, { totalDevices: 2, passedDevices: 1, failedDevices: 1 });
   assert.deepStrictEqual(mixedStatus.data.devices.map((d: any) => [d.serialNumber, d.verdict]), [['SN-MIXED-PASS', 'PASS'], ['SN-MIXED-FAIL', 'FAIL']]);
