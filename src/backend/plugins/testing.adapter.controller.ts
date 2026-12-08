@@ -6713,17 +6713,68 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     return true;
   }
 
+  private currentBatchUser(request: any): string {
+    const username = String(request?.user?.username || '').trim();
+    if (!username) throw new UnauthorizedException('Authentication token missing or invalid');
+    return username;
+  }
+
+  // Mỗi user có một session riêng cho cùng batch. Dùng session.id thay vì batch.current_session_id.
+  private async getOrCreateUserSession(manager: any, batchId: string, createdBy: string, startedAt?: Date) {
+    const now = startedAt || new Date();
+    const rows = await this.queryBatchTransaction(manager,
+      `SELECT * FROM system_schema.device_test_batch_sessions
+       WHERE batch_id = $1 AND created_by = $2
+       ORDER BY started_at DESC LIMIT 1 FOR UPDATE`,
+      [batchId, createdBy],
+    ).catch(() => []);
+    if (rows?.[0]) return rows[0];
+    const created = await this.queryBatchTransaction(manager,
+      `INSERT INTO system_schema.device_test_batch_sessions (batch_id, status, verdict, started_at, created_by)
+       VALUES ($1, 'RUNNING', 'PENDING', $2, $3) RETURNING *`,
+      [batchId, now, createdBy],
+    );
+    return created[0];
+  }
+
+  private async resolveUserSession(manager: any, batchId: string, request: any) {
+    const username = this.currentBatchUser(request);
+    const rows = await this.queryBatchTransaction(manager,
+      `SELECT * FROM system_schema.device_test_batch_sessions
+       WHERE batch_id = $1 AND created_by = $2
+       ORDER BY started_at DESC LIMIT 1`,
+      [batchId, username],
+    ).catch(() => []);
+    // Batch cũ chưa có created_by/session_id: vẫn đọc được kết quả qua current_session_id.
+    if (!rows?.length) {
+      const legacy = await this.queryBatchTransaction(manager,
+        `SELECT s.* FROM system_schema.device_test_batches b
+         JOIN system_schema.device_test_batch_sessions s ON s.id = b.current_session_id
+         WHERE b.id = $1`,
+        [batchId],
+      ).catch(() => []);
+      return { session: legacy?.[0] || null, username };
+    }
+    return { session: rows[0], username };
+  }
+
   @Get(['api/plugins/testing/test-batches/running', 'api/v1/plugins/testing/test-batches/running'])
   @UseGuards(JwtAuthGuard)
   async getRunningTestBatch(@Req() request: any) {
+    const username = this.currentBatchUser(request);
     const ds = typeof this.databaseService?.getDataSourceForTable === 'function' ? this.databaseService.getDataSourceForTable('devices') : null;
     if (!ds) throw new HttpException('Database unavailable', HttpStatus.SERVICE_UNAVAILABLE);
     const rows = await ds.query(
       `SELECT b.id, b.batch_code, b.batch_name, b.status, b.started_at, b.flow_duration_seconds,
-              COALESCE(sotb.so_number, b.metadata->>'soNumber') AS so_number
+              COALESCE(sotb.so_number, b.metadata->>'soNumber') AS so_number,
+              s.id AS session_id, s.started_at AS session_started_at
        FROM system_schema.device_test_batches b
        LEFT JOIN system_schema.so_test_batches sotb ON b.id = sotb.batch_id
-       WHERE b.status = 'RUNNING' ORDER BY b.started_at DESC`,
+       LEFT JOIN system_schema.device_test_batch_sessions s
+         ON s.batch_id = b.id AND s.created_by = $1 AND s.status = 'RUNNING'
+       WHERE b.status = 'RUNNING' AND (s.id IS NOT NULL OR b.created_by = $1)
+       ORDER BY b.started_at DESC`,
+      [username],
     );
     return { success: true, data: rows };
   }
@@ -6739,9 +6790,11 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       if (!rows.length) throw new NotFoundException('Không tìm thấy Test Batch');
       this.assertTestBatchOwner(rows[0], request);
       if (rows[0].status !== 'RUNNING') throw new ConflictException('Test Batch không đang chạy');
+      const { session } = await this.resolveUserSession(manager, id, request);
+      if (!session) throw new NotFoundException('Không tìm thấy session kiểm thử của user này');
       await manager.query(`UPDATE system_schema.device_test_batches SET status = 'STOPPED', finished_at = NOW(), updated_at = NOW() WHERE id = $1`, [id]);
-      await manager.query(`UPDATE system_schema.device_test_batch_items SET status = 'STOPPED', updated_at = NOW() WHERE batch_id = $1 AND status = 'RUNNING'`, [id]);
-      if (rows[0].current_session_id) await manager.query(`UPDATE system_schema.device_test_batch_sessions SET status = 'STOPPED', finished_at = NOW(), result = jsonb_build_object('items', COALESCE((SELECT jsonb_agg(to_jsonb(i)) FROM system_schema.device_test_batch_items i WHERE i.batch_id = $2), '[]'::jsonb)) WHERE id = $1`, [rows[0].current_session_id, id]);
+      await manager.query(`UPDATE system_schema.device_test_batch_items SET status = 'STOPPED', updated_at = NOW() WHERE batch_id = $1 AND session_id = $2 AND status = 'RUNNING'`, [id, session.id]);
+      await manager.query(`UPDATE system_schema.device_test_batch_sessions SET status = 'STOPPED', finished_at = NOW(), result = jsonb_build_object('items', COALESCE((SELECT jsonb_agg(to_jsonb(i)) FROM system_schema.device_test_batch_items i WHERE i.session_id = $2), '[]'::jsonb)) WHERE id = $1`, [session.id, session.id]);
     });
     return { success: true, data: { batchId: id, status: 'STOPPED' } };
   }
@@ -6757,11 +6810,15 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       if (!rows.length) throw new NotFoundException('Không tìm thấy Test Batch');
       const batch = rows[0];
       this.assertTestBatchOwner(batch, request);
+      const { session } = await this.resolveUserSession(manager, id, request);
+      if (!session) throw new NotFoundException('Không tìm thấy session kiểm thử của user này');
+      const sessionId = session.id;
 
       const items = await this.queryBatchTransaction(
         manager,
-        `SELECT * FROM system_schema.device_test_batch_items WHERE batch_id = $1 ORDER BY serial_number ASC`,
-        [id],
+        `SELECT * FROM system_schema.device_test_batch_items
+         WHERE batch_id = $1 AND (session_id = $2 OR ($3::boolean AND session_id IS NULL)) ORDER BY serial_number ASC`,
+        [id, sessionId, !session.created_by],
       ).catch(() => []);
 
       const criteria = await this.resolveBatchCriteria(batch, manager);
@@ -6845,7 +6902,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           const testRawData = JSON.stringify({
             batchCode: batch.batch_code,
             testBatchId: batch.id,
-            sessionId: batch.current_session_id || null,
+            sessionId: sessionId || null,
             batchId: batch.id,
             itemVerdict,
             comparisonResult: item.comparison_result,
@@ -7002,13 +7059,13 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         SET status = 'COMPLETED', verdict = $2, finished_at = $3, duration_seconds = $4, updated_at = $3
         WHERE id = $1
       `, [id, finalVerdict, finished, elapsed]).catch(() => {});
-      if (batch.current_session_id) await manager.query(`UPDATE system_schema.device_test_batch_sessions SET status = 'COMPLETED', verdict = $2, finished_at = $3, result = $4::jsonb WHERE id = $1`, [batch.current_session_id, finalVerdict, finished, JSON.stringify({ items, simulationVars: Object.fromEntries(items.map(item => [item.dev_eui, item.simulation_vars || {}])) })]);
+      if (sessionId) await manager.query(`UPDATE system_schema.device_test_batch_sessions SET status = 'COMPLETED', verdict = $2, finished_at = $3, result = $4::jsonb WHERE id = $1`, [sessionId, finalVerdict, finished, JSON.stringify({ items, simulationVars: Object.fromEntries(items.map(item => [item.dev_eui, item.simulation_vars || {}])) })]);
 
       return {
         success: true,
         data: {
           batchId: id,
-          sessionId: batch.current_session_id || null,
+          sessionId: sessionId || null,
           status: 'COMPLETED',
           verdict: finalVerdict,
           finishedAt: finished,
@@ -7582,7 +7639,15 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       }
       const batch = batches[0];
       this.assertTestBatchOwner(batch, request);
-      if (batch.status === 'RUNNING') throw new ConflictException('Test Batch đang chạy');
+      const username = this.currentBatchUser(request);
+      if (batch.status === 'RUNNING') {
+        const ownSessions = await this.queryBatchTransaction(ds,
+          `SELECT id FROM system_schema.device_test_batch_sessions
+           WHERE batch_id = $1 AND created_by = $2 AND status = 'RUNNING' ORDER BY started_at DESC LIMIT 1`,
+          [id, username],
+        ).catch(() => []);
+        if (ownSessions.length)throw new ConflictException('Test Batch đang chạy');
+      }
       const storedFlow = typeof batch.simulation_flow === 'string' ? JSON.parse(batch.simulation_flow) : batch.simulation_flow;
       flowBlocks = Array.isArray(storedFlow) ? storedFlow : storedFlow?.flowBlocks || [];
       this.simulationDuration(flowBlocks);
@@ -7639,7 +7704,11 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       if (flowBlocks.some(b => ['REF', 'REFERENCE', 'SIMU', 'SIMULATOR'].includes((b.targetDevice || '').toUpperCase())) && devices.some(d => !/^[0-9a-fA-F]{16}$/.test(d.referenceDevEui || d.reference_dev_eui || ''))) {
         throw new BadRequestException('Flow có REF/SIMU: mỗi DUT phải chọn thiết bị tham chiếu với DevEUI hợp lệ');
       }
-      await this.queryBatchTransaction(ds, `DELETE FROM system_schema.device_test_batch_items WHERE batch_id = $1`, [id]);
+      const startedAt = new Date();
+      const session = await this.getOrCreateUserSession(ds, id, username, startedAt);
+      const sessionId = session.id;
+      // Chỉ xoá item của session hiện tại; item session khác / legacy (session_id IS NULL) giữ nguyên.
+      await this.queryBatchTransaction(ds, `DELETE FROM system_schema.device_test_batch_items WHERE batch_id = $1 AND session_id = $2`, [id, sessionId]);
 
       for (const d of devices) {
         const dutSerial = d.serialNumber || d.serial_number || 'DUT-UNKNOWN';
@@ -7658,13 +7727,13 @@ export class TestingAdapterController implements OnApplicationBootstrap {
 
         await this.queryBatchTransaction(ds, `
           INSERT INTO system_schema.device_test_batch_items (
-            batch_id, device_test_registration_id, serial_number, dev_eui,
+            batch_id, session_id, device_test_registration_id, serial_number, dev_eui,
             item_code, fw_version, reference_device_id, reference_serial_number,
             reference_dev_eui, reference_device_name, status, verdict,
             dut_values, reference_values, comparison_result, packets_received,
             rules_passed, rules_failed, simulation_devices_data, reference_devices_data
           ) VALUES (
-            $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+            $1, $14, $2, $3, $4, $5, $6, $7, $8, $9, $10,
             'RUNNING', 'PENDING', '{}'::jsonb, '{}'::jsonb, $11::jsonb, 0, 0, 0, $12::jsonb, $13::jsonb
           )
         `, [
@@ -7681,20 +7750,15 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           JSON.stringify(comparison),
           JSON.stringify(d.simulationDevicesData || d.simulation_devices_data || []),
           JSON.stringify(d.referenceDevicesData || d.reference_devices_data || []),
+          sessionId,
         ]);
       }
 
-      const now = new Date();
-      const sessionRows = await this.queryBatchTransaction(ds, `
-        INSERT INTO system_schema.device_test_batch_sessions (batch_id, status, verdict, started_at)
-        VALUES ($1, 'RUNNING', 'PENDING', $2) RETURNING id
-      `, [id, now]);
-      const sessionId = sessionRows?.[0]?.id || (typeof require !== 'undefined' ? require('crypto').randomUUID() : '00000000-0000-0000-0000-000000000001');
       await this.queryBatchTransaction(ds, `
         UPDATE system_schema.device_test_batches
-        SET status = 'RUNNING', verdict = 'PENDING', started_at = $2, finished_at = NULL, duration_seconds = 0, simulation_vars = '{}'::jsonb, updated_at = $2, current_session_id = $3
+        SET status = 'RUNNING', verdict = 'PENDING', finished_at = NULL, updated_at = $2
         WHERE id = $1
-      `, [id, now, sessionId]);
+      `, [id, startedAt]);
 
       return {
         success: true,
@@ -7705,7 +7769,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           sessionId,
           status: 'RUNNING',
           flowDurationSeconds: batch.flow_duration_seconds,
-          startedAt: now.toISOString(),
+          startedAt: startedAt.toISOString(),
           totalDevices: devices.length,
         },
       };
@@ -7737,10 +7801,18 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       }
       const batch = batches[0];
       this.assertTestBatchOwner(batch, request);
+      const { session } = await this.resolveUserSession(ds, id, request);
+      const sessionId = session?.id || batch.current_session_id || null;
+      const includeLegacy = !!session && !session.created_by;
 
       const items = await this.queryBatchTransaction(ds,
-        `SELECT * FROM system_schema.device_test_batch_items WHERE batch_id = $1 ORDER BY serial_number ASC`,
-        [id],
+        `SELECT * FROM system_schema.device_test_batch_items
+         WHERE batch_id = $1 AND (
+           ($2::uuid IS NOT NULL AND session_id = $2)
+           OR ($3::boolean AND session_id IS NULL)
+           OR ($2::uuid IS NULL AND session_id IS NULL)
+         ) ORDER BY serial_number ASC`,
+        [id, sessionId, includeLegacy],
       ).catch(() => []);
 
       const flowDuration = batch.flow_duration_seconds || 60;
@@ -7748,8 +7820,9 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       let remainingSeconds = flowDuration;
       let progressPercent = 0;
 
-      if (batch.status === 'RUNNING' && batch.started_at) {
-        const started = new Date(batch.started_at).getTime();
+      const statusBase = session?.started_at || batch.started_at;
+      if (batch.status === 'RUNNING' && statusBase) {
+        const started = new Date(statusBase).getTime();
         const now = Date.now();
         elapsedSeconds = Math.max(0, Math.floor((now - started) / 1000));
         remainingSeconds = Math.max(0, flowDuration - elapsedSeconds);
@@ -8112,7 +8185,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
 
               const testRawData = JSON.stringify({
                 batch_id: batch.id,
-                sessionId: batch.current_session_id || null,
+                sessionId: sessionId || null,
                 referenceDevices: comp.reference_devices || [],
                 simulationVars: item.simulation_vars || {},
                 batch_code: batch.batch_code,
