@@ -8384,7 +8384,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         success: true,
         data: {
           batchId: batch.id,
-          sessionId: batch.current_session_id || null,
+          sessionId: sessionId || null,
           batchCode: batch.batch_code,
           batchName: batch.batch_name,
           soNumber: resolvedSoNumber,
