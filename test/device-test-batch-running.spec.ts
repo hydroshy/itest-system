@@ -12,13 +12,26 @@ async function run() {
     { id: 'b1', batch_code: 'B1', created_by: 'bob', status: 'RUNNING' },
     { id: 'done', batch_code: 'DONE', created_by: 'alice', status: 'COMPLETED' },
   ].map(b => ({ ...b, started_at: new Date(), flow_duration_seconds: 3600 }));
-  const items = batches.map(b => ({ id: `${b.id}-dut`, batch_id: b.id, serial_number: `${b.id}-serial`, status: 'RUNNING' }));
+  const items = batches.map(b => ({ id: `${b.id}-dut`, batch_id: b.id, serial_number: `${b.id}-serial`, status: 'RUNNING', session_id: `${b.id}-sess-alice` }));
+  const sessions = [
+    { id: 'a1-sess-alice', batch_id: 'a1', created_by: 'alice', status: 'RUNNING', started_at: new Date(), verdict: 'PENDING' },
+    { id: 'a2-sess-alice', batch_id: 'a2', created_by: 'alice', status: 'RUNNING', started_at: new Date(), verdict: 'PENDING' },
+    { id: 'b1-sess-bob', batch_id: 'b1', created_by: 'bob', status: 'RUNNING', started_at: new Date(), verdict: 'PENDING' },
+    { id: 'done-sess-alice', batch_id: 'done', created_by: 'alice', status: 'COMPLETED', started_at: new Date(), verdict: 'DONE' },
+  ];
   const writes: string[] = [];
   const ds = {
     transaction: async (work: (manager: any) => Promise<any>) => work(ds),
     query: async (sql: string, params: any[] = []) => {
       if (/^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT)/.test(sql)) return [];
       if (sql.includes('SELECT') && sql.includes('device_test_batches')) {
+        if (sql.includes('JOIN system_schema.device_test_batch_sessions')) {
+          const user = params[0];
+          return sessions
+            .filter(s => s.created_by === user && s.status === 'RUNNING')
+            .map(s => ({ ...batches.find(b => b.id === s.batch_id), session_id: s.id, session_started_at: s.started_at, status: s.status }))
+            .filter(r => r.id);
+        }
         if (sql.includes('LOWER(created_by)') || sql.includes('LOWER(b.created_by)')) {
           return batches.filter(b => b.created_by.toLowerCase() === params[0].toLowerCase() && (!sql.includes("status = 'RUNNING'") || b.status === 'RUNNING'));
         }
@@ -30,12 +43,17 @@ async function run() {
         }
         return batches;
       }
-      if (sql.includes('UPDATE system_schema.device_test_batches')) {
+      if (sql.includes('SELECT') && sql.includes('device_test_batch_sessions')) {
+        // /running binds username at $1; resolveUserSession binds batchId at $1.
+        const user = params[1] || params[0];
+        return sessions.filter(s => s.batch_id === params[0] && s.created_by === user);
+      }
+      if (sql.includes('UPDATE system_schema.device_test_batch_sessions')) {
         writes.push(sql);
-        const b = batches.find(b => b.id === params[0] && b.status === 'RUNNING');
-        if (!b) return [];
-        b.status = 'STOPPED';
-        return [b];
+        const sess = sessions.find(s => s.id === params[0]);
+        if (!sess) return [];
+        sess.status = 'STOPPED';
+        return [sess];
       }
       if (sql.includes('UPDATE system_schema.device_test_batch_items')) {
         writes.push(sql);
@@ -43,7 +61,7 @@ async function run() {
         return [];
       }
       if (sql.includes('SELECT') && sql.includes('device_test_batch_items')) {
-        return items.filter(i => i.batch_id === params[0]);
+        return items.filter(i => i.batch_id === params[0] && i.session_id === params[1]);
       }
       // No telemetry for these DUTs; exercise batch isolation, not decoder evaluation.
       return [];
@@ -53,13 +71,11 @@ async function run() {
   const allBatches = await controller.getTestBatches({}, other);
   assert.strictEqual(allBatches.data.length, 4);
   const running = await controller.getRunningTestBatch(other);
-  assert.deepStrictEqual(running.data.map((b: any) => b.id), ['a1', 'a2', 'b1']);
+  assert.deepStrictEqual(running.data.map((b: any) => b.id), ['b1']);
 
-  // Other user with permission can view, inspect status and execute batch
-  const statusOther = await controller.getTestBatchStatus('a1', other);
-  assert.strictEqual(statusOther.data.batchId, 'a1');
-  const batchByIdOther = await controller.getTestBatchById('a1', other);
-  assert.strictEqual(batchByIdOther.data.id, 'a1');
+  // Other user can list/read batch metadata, but /status is scoped to own session.
+  await assert.rejects(() => controller.getTestBatchStatus('a1', other), (e: any) => e.getStatus() === 404);
+  await assert.rejects(() => controller.getTestBatchById('a1', other), (e: any) => e.getStatus() === 404);
 
   const baseWrites = writes.length;
   await assert.rejects(() => controller.deleteTestBatch('a1', owner), (e: any) => e.getStatus() === 409);
@@ -74,7 +90,7 @@ async function run() {
   assert.strictEqual(items.find(i => i.batch_id === 'a2')?.status, 'RUNNING');
   assert.strictEqual(batches.find(b => b.id === 'b1')?.status, 'RUNNING');
   const remaining = await controller.getRunningTestBatch(owner);
-  assert.deepStrictEqual(remaining.data.map((b: any) => b.id), ['a2', 'b1']);
+  assert.deepStrictEqual(remaining.data.map((b: any) => b.id), ['a2']);
 
   const stopped = await controller.getTestBatchStatus('a1', owner);
   assert.strictEqual(stopped.data.status, 'STOPPED');
@@ -106,8 +122,11 @@ async function run() {
       if (sql.includes('SELECT * FROM system_schema.device_test_batches')) return [{
         id: 'timeline', created_by: 'alice', status: 'RUNNING', started_at: started, flow_duration_seconds: 3600,
       }];
+      if (sql.includes('device_test_batch_sessions')) return [{
+        id: 'timeline-sess', batch_id: 'timeline', created_by: 'alice', status: 'RUNNING', started_at: started, verdict: 'PENDING',
+      }];
       if (sql.includes('SELECT * FROM system_schema.device_test_batch_items')) return [{
-        id: 'dut', serial_number: 'serial', dev_eui: 'aa', reference_dev_eui: withReference ? 'bb' : null,
+        id: 'dut', serial_number: 'serial', dev_eui: 'aa', reference_dev_eui: withReference ? 'bb' : null, session_id: 'timeline-sess',
       }];
       if (sql.includes('so_test_batches')) return [{ so_number: 'SO/2026/001' }];
       if (sql.includes('FROM devices.device_packets')) {
@@ -152,8 +171,11 @@ async function run() {
       if (sql.includes('SELECT * FROM system_schema.device_test_batches')) return [{
         id: 'no-uplink', created_by: 'alice', status: 'RUNNING', started_at: started, flow_duration_seconds: 3600,
       }];
+      if (sql.includes('device_test_batch_sessions')) return [{
+        id: 'no-uplink-sess', batch_id: 'no-uplink', created_by: 'alice', status: 'RUNNING', started_at: started, verdict: 'PENDING',
+      }];
       if (sql.includes('SELECT * FROM system_schema.device_test_batch_items')) return [{
-        id: 'dut-zero', serial_number: 'serial-zero', dev_eui: 'aa', reference_dev_eui: 'bb',
+        id: 'dut-zero', serial_number: 'serial-zero', dev_eui: 'aa', reference_dev_eui: 'bb', session_id: 'no-uplink-sess',
       }];
       if (sql.includes('FROM devices.device_packets') || sql.includes('FROM system_schema.device_packets')) {
         // Query must use created_at >= started_at filter and never LIMIT 5 without date filter
@@ -252,6 +274,12 @@ async function run() {
           flow_duration_seconds: 10, // already elapsed
         }];
       }
+      if (sql.includes('SELECT * FROM system_schema.device_test_batch_sessions')) {
+        return [{
+          id: 'batch-finish-sess', batch_id: 'batch-finish', created_by: 'alice',
+          status: 'RUNNING', verdict: 'PENDING', started_at: testBatchFinishedAt,
+        }];
+      }
       if (sql.includes('SELECT * FROM system_schema.device_test_batch_items')) {
         return [{
           id: 'item-finish-1',
@@ -336,8 +364,11 @@ async function run() {
       if (sql.includes('SELECT * FROM system_schema.device_test_batches')) {
         return [{ id: 'batch-mixed', batch_code: 'BATCH-MIXED', created_by: 'mixed', status: 'RUNNING', started_at: testBatchFinishedAt, flow_duration_seconds: 10,        auto_check_criteria: { functionRules: [{ function_name: 'CHECKVALUE', parameter_name: 'rssi', low_threshold: -100, high_threshold: -30 }] } }];
       }
+      if (sql.includes('SELECT * FROM system_schema.device_test_batch_sessions')) {
+        return [{ id: 'batch-mixed-sess', batch_id: 'batch-mixed', created_by: 'mixed', status: 'RUNNING', verdict: 'PENDING', started_at: testBatchFinishedAt }];
+      }
       if (sql.includes('SELECT * FROM system_schema.device_test_batch_items')) {
-        if (params[0] === 'batch-mixed') return mixedItems;
+        if (params[0] === 'batch-mixed') return mixedItems.map(i => ({ ...i, session_id: 'batch-mixed-sess' }));
         return [];
       }
         if (sql.includes('SELECT') && sql.includes('device_packets')) {
@@ -374,7 +405,8 @@ async function run() {
   const failRule = mixedStatus.data.devices[1].comparisonResult.failed_rules[0];
   assert.strictEqual(failRule.functionName, 'CHECKVALUE');
   assert.strictEqual(failRule.parameter, 'rssi');
-  assert(mixedQueries.some(q => q.includes('UPDATE system_schema.device_test_batches') && q.includes("status = 'COMPLETED'")), 'batch must be persisted COMPLETED');
+  assert(mixedQueries.some(q => q.includes('UPDATE system_schema.device_test_batch_sessions') && q.includes("status = 'COMPLETED'")), 'session must be persisted COMPLETED');
+  assert(!mixedQueries.some(q => q.includes('UPDATE system_schema.device_test_batches')), 'shared batch row must remain untouched');
 
   console.log('PASS: batch-level DONE/COMPLETED with per-item PASS/FAIL, failed_rules, and summary counts');
 }
