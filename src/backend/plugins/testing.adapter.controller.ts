@@ -7662,20 +7662,23 @@ export class TestingAdapterController implements OnApplicationBootstrap {
 
       // Guard: Thiết bị đang trong test batch khác có status RUNNING thì không thể thêm vào test batch khác
       const devSerials = devices.map((d: any) => d.serialNumber || d.serial_number).filter(Boolean);
-      if (devSerials.length > 0) {
+      const devEuis = devices.map((d: any) => String(d.devEui || d.dev_eui || '').replace(/:/g, '').toLowerCase()).filter(Boolean);
+      if (devSerials.length > 0 || devEuis.length > 0) {
         const busyRows = await this.queryBatchTransaction(
           ds,
-          `SELECT bi.serial_number, b.batch_code
+          `SELECT bi.serial_number, b.batch_code, b.id AS batch_id
            FROM system_schema.device_test_batch_items bi
            JOIN system_schema.device_test_batches b ON bi.batch_id = b.id
-           WHERE b.status = 'RUNNING' AND b.id != $1 AND bi.serial_number = ANY($2)`,
-          [id, devSerials],
+           WHERE b.status = 'RUNNING'
+             AND (bi.serial_number = ANY($1)
+                  OR LOWER(REPLACE(COALESCE(bi.dev_eui, ''), ':', '')) = ANY($2))`,
+          [devSerials, devEuis],
         ).catch(() => []);
 
         if (busyRows && busyRows.length > 0) {
           const detail = busyRows.map((r: any) => `${r.serial_number} (đang chạy ở batch ${r.batch_code})`).join(', ');
           throw new BadRequestException(
-            `Thiết bị đang chạy test batch khác: ${detail}. Không thể thêm vào test batch khác trừ khi đã hoàn thành hoặc chưa bắt đầu.`,
+            `Thiết bị đang chạy test batch: ${detail}. Không thể dùng lại khi đang RUNNING.`,
           );
         }
       }
