@@ -6997,55 +6997,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
             }
           }
 
-          if (!reg.is_reference) {
-            await this.queryBatchTransaction(manager, `
-              DELETE FROM system_schema.device_test_registrations
-              WHERE LOWER(serial_number) = LOWER($1) OR LOWER(REPLACE(COALESCE(dev_eui, ''), ':', '')) = LOWER(REPLACE($2, ':', ''))
-            `, [item.serial_number || '', item.dev_eui || '']).catch(() => {});
-
-            await this.queryBatchTransaction(manager, `
-              DELETE FROM devices.devices
-              WHERE LOWER(serial_number) = LOWER($1) OR LOWER(REPLACE(COALESCE(network_id, ''), ':', '')) = LOWER(REPLACE($2, ':', ''))
-            `, [item.serial_number || '', item.dev_eui || '']).catch(() => {});
-
-            await this.queryBatchTransaction(manager, `
-              DELETE FROM system_schema.devices
-              WHERE LOWER(serial_number) = LOWER($1) OR LOWER(REPLACE(COALESCE(network_id, ''), ':', '')) = LOWER(REPLACE($2, ':', ''))
-            `, [item.serial_number || '', item.dev_eui || '']).catch(() => {});
-
-            try {
-              const serverRepo = this.databaseService.getRepositoryForTable('network_servers', ChirpstackNetworkServerEntity);
-              let srv: any = null;
-              let serverUrl = reg.network_server_url || '';
-              let apiToken = '';
-              if (reg.network_server_id) {
-                srv = await serverRepo.findOne({ where: { id: reg.network_server_id } }).catch(() => null);
-              }
-              if (!srv) {
-                srv = await serverRepo.findOne({ where: { isActive: true } }).catch(() => null);
-              }
-              if (srv) {
-                serverUrl = srv.apiUrl || srv.api_url || serverUrl;
-                apiToken = srv.apiToken || srv.api_token || '';
-              }
-              if (serverUrl && apiToken) {
-                const cleanDevEui = (reg.dev_eui || item.dev_eui || '').replace(/[^0-9a-fA-F]/g, '').toLowerCase();
-                const csUrl = `${serverUrl.replace(/\/+$/, '')}/api/devices/${encodeURIComponent(cleanDevEui)}`;
-                await fetch(csUrl, {
-                  method: 'DELETE',
-                  headers: {
-                    'Accept': 'application/json',
-                    'Grpc-Metadata-Authorization': `Bearer ${apiToken}`,
-                    'Authorization': `Bearer ${apiToken}`,
-                  },
-                  signal: AbortSignal.timeout(5000),
-                }).catch(() => null);
-              }
-            } catch (csErr: any) {
-              this.logger.debug(`ChirpStack auto-delete skip for ${reg.dev_eui}: ${csErr.message}`);
-            }
-          }
-        } catch (traceErr: any) {
+                  } catch (traceErr: any) {
           this.logger.debug(`Traceability sync skip: ${traceErr.message}`);
         }
       }
@@ -8277,61 +8229,6 @@ export class TestingAdapterController implements OnApplicationBootstrap {
                   ]).catch((insErr: any) => {
                     this.logger.debug(`Traceability insert note: ${insErr.message}`);
                   });
-                }
-              }
-
-              // Auto-delete the device after test batch finishes so it cannot be re-tested without re-adding
-              await this.queryBatchTransaction(ds, `
-                DELETE FROM system_schema.device_test_registrations
-                WHERE (serial_number = $1 OR dev_eui = $2)
-                  AND COALESCE(is_reference, false) = false
-              `, [item.serial_number, item.dev_eui]);
-
-              // Also delete from devices table
-              try {
-                const deviceRepo = this.databaseService.getRepositoryForTable('devices', TestingDeviceEntity);
-                if (item.serial_number) {
-                  await deviceRepo.delete({ serial_number: item.serial_number }).catch(() => null);
-                }
-                if (item.dev_eui) {
-                  await deviceRepo.delete({ network_id: item.dev_eui.toUpperCase() }).catch(() => null);
-                }
-              } catch (e: any) {
-                this.logger.warn(`Could not delete from devices.devices: ${e.message}`);
-              }
-
-              // Best-effort delete from ChirpStack
-              if (reg.dev_eui && (reg.network_server_url || reg.network_server_id)) {
-                try {
-                  let serverUrl = reg.network_server_url;
-                  let apiToken = '';
-                  const serverRepo = this.databaseService.getRepositoryForTable('lorawan_chirpstack', ChirpstackNetworkServerEntity);
-                  let srv = null;
-                  if (reg.network_server_id) {
-                    srv = await serverRepo.findOne({ where: { id: reg.network_server_id } }).catch(() => null);
-                  }
-                  if (!srv) {
-                    srv = await serverRepo.findOne({ where: { isActive: true } }).catch(() => null);
-                  }
-                  if (srv) {
-                    serverUrl = srv.apiUrl || srv.api_url || serverUrl;
-                    apiToken = srv.apiToken || srv.api_token || '';
-                  }
-                  if (serverUrl && apiToken) {
-                    const cleanDevEui = (reg.dev_eui || '').replace(/[^0-9a-fA-F]/g, '').toLowerCase();
-                    const csUrl = `${serverUrl.replace(/\/+$/, '')}/api/devices/${encodeURIComponent(cleanDevEui)}`;
-                    await fetch(csUrl, {
-                      method: 'DELETE',
-                      headers: {
-                        'Accept': 'application/json',
-                        'Grpc-Metadata-Authorization': `Bearer ${apiToken}`,
-                        'Authorization': `Bearer ${apiToken}`,
-                      },
-                      signal: AbortSignal.timeout(5000),
-                    }).catch(() => null);
-                  }
-                } catch (csErr: any) {
-                  this.logger.debug(`ChirpStack auto-delete skip for ${reg.dev_eui}: ${csErr.message}`);
                 }
               }
 
