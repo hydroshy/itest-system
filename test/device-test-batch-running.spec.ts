@@ -46,7 +46,7 @@ async function run() {
       if (sql.includes('SELECT') && sql.includes('device_test_batch_sessions')) {
         // /running binds username at $1; resolveUserSession binds batchId at $1.
         const user = params[1] || params[0];
-        return sessions.filter(s => s.batch_id === params[0] && s.created_by === user);
+        return sessions.filter(s => s.batch_id === params[0] && s.created_by.toLowerCase() === String(user || '').toLowerCase());
       }
       if (sql.includes('UPDATE system_schema.device_test_batch_sessions')) {
         writes.push(sql);
@@ -73,9 +73,18 @@ async function run() {
   const running = await controller.getRunningTestBatch(other);
   assert.deepStrictEqual(running.data.map((b: any) => b.id), ['b1']);
 
-  // Other user can list/read batch metadata, but /status is scoped to own session.
+  // Other user can list/read batch metadata and config; /status and mutations stay scoped to own session.
   await assert.rejects(() => controller.getTestBatchStatus('a1', other), (e: any) => e.getStatus() === 404);
-  await assert.rejects(() => controller.getTestBatchById('a1', other), (e: any) => e.getStatus() === 404);
+  const foreignDetail = await controller.getTestBatchById('a1', other);
+  assert.strictEqual(foreignDetail.data.batchCode, 'A1');
+  assert.strictEqual(foreignDetail.data.flowDurationSeconds, 3600);
+  assert.deepStrictEqual(foreignDetail.data.items, []);
+  assert.strictEqual(foreignDetail.data.status, 'RUNNING');
+
+  // JWT username may differ in case from the session owner; resolve must still match.
+  const caseDetail = await controller.getTestBatchById('a1', { user: { username: 'ALICE' } });
+  assert.strictEqual(caseDetail.data.status, 'RUNNING');
+  assert.strictEqual(caseDetail.data.items.length, 1);
 
   const baseWrites = writes.length;
   await assert.rejects(() => controller.deleteTestBatch('a1', owner), (e: any) => e.getStatus() === 409);

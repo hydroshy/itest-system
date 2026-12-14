@@ -6748,7 +6748,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     const username = this.currentBatchUser(request);
     const rows = await this.queryBatchTransaction(manager,
       `SELECT * FROM system_schema.device_test_batch_sessions
-       WHERE batch_id = $1 AND created_by = $2
+       WHERE batch_id = $1 AND LOWER(created_by) = LOWER($2)
        ORDER BY started_at DESC LIMIT 1`,
       [batchId, username],
     ).catch(() => []);
@@ -7039,12 +7039,16 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       const batch = batches[0];
       this.assertTestBatchOwner(batch, request);
       const { session } = await this.resolveUserSession(ds, id, request);
-      if (!session) throw new NotFoundException('Không tìm thấy session kiểm thử của user này');
-
-      const items = await ds.query(
+      // Config read (load SO/ITEM, timer) must work before this user starts a session.
+      // Do not fall back to another user's session: expose only caller-owned items.
+      const items = session ? await ds.query(
         `SELECT * FROM system_schema.device_test_batch_items WHERE batch_id = $1 AND session_id = $2 ORDER BY serial_number ASC`,
         [id, session.id],
-      ).catch(() => []);
+      ).catch(() => []) : [];
+      const statusBase = session?.started_at || batch.started_at;
+      const elapsed = session?.duration_seconds ?? (statusBase && session?.finished_at
+        ? Math.max(0, Math.floor((new Date(session.finished_at).getTime() - new Date(statusBase).getTime()) / 1000))
+        : null);
 
       return {
         success: true,
@@ -7067,11 +7071,11 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           simulationDevices: batch.simulation_devices || [],
           simulatorDevice: batch.simulator_device || null,
           maxDevices: batch.max_devices,
-          status: session.status,
-          verdict: session.verdict,
-          durationSeconds: session.duration_seconds ?? batch.duration_seconds,
-          startedAt: session.started_at || batch.started_at,
-          finishedAt: session.finished_at || batch.finished_at || null,
+          status: session?.status ?? batch.status ?? 'DRAFT',
+          verdict: session?.verdict ?? batch.verdict ?? 'PENDING',
+          durationSeconds: elapsed ?? batch.duration_seconds ?? null,
+          startedAt: statusBase ?? null,
+          finishedAt: session?.finished_at ?? batch.finished_at ?? null,
           createdBy: batch.created_by,
           createdAt: batch.created_at,
           items: items.map((i: any) => ({
