@@ -325,7 +325,12 @@ if (sql.includes("status 'RUNNING' LIMIT 1")) return [];
       if (sql.includes('UPDATE traceability_manager.traceability_device')) return [{ id: 'trace-dev-1' }];
       if (sql.includes('DELETE FROM system_schema.device_test_registrations')) return [];
       if (sql.includes('UPDATE system_schema.device_test_batch_items')) return [];
-      if (sql.includes('UPDATE system_schema.device_test_batches')) return [];
+      if (sql.includes('UPDATE system_schema.device_test_batches')) {
+        writes.push(sql);
+        batches.find(b => b.id === 'batch-finish')!.status = 'COMPLETED';
+        return [];
+      }
+      if (sql.includes('UPDATE system_schema.device_test_batch_items')) return [];
       return [];
     },
   };
@@ -338,10 +343,10 @@ if (sql.includes("status 'RUNNING' LIMIT 1")) return [];
   assert.strictEqual(completionStatus.success, true);
   assert.strictEqual(completionStatus.data.status, 'COMPLETED');
   assert.strictEqual(completionStatus.data.verdict, 'DONE');
-assert(
-completionQueries.some(=> q.includes('UPDATE system_schema.device_test_batches') && q.includes("status 'COMPLETED'")),
- 'Must complete batch row when last session completes'
-);
+  assert.ok(
+    completionQueries.some(q => q.includes('UPDATE system_schema.device_test_batches') && q.includes("status = 'COMPLETED'")),
+    'Must complete batch row when last session completes'
+  );
   assert.deepStrictEqual(completionStatus.data.summary, { totalDevices: 1, passedDevices: 1, failedDevices: 0 });
 
   // Verify traceability device was upserted
@@ -421,7 +426,7 @@ if (sql.includes("status = 'RUNNING' LIMIT 1")) return [];
   assert.strictEqual(failRule.functionName, 'CHECKVALUE');
   assert.strictEqual(failRule.parameter, 'rssi');
   assert(mixedQueries.some(q => q.includes('UPDATE system_schema.device_test_batch_sessions') && q.includes("status = 'COMPLETED'")), 'session must be persisted COMPLETED');
-  assert(mixedQueries.some(=> q.includes('UPDATE system_schema.device_test_batches') && q.includes("status = 'COMPLETED'")), 'shared batch row completes when no session remains RUNNING');
+  assert(mixedQueries.some(q => q.includes('UPDATE system_schema.device_test_batches') && q.includes("status = 'COMPLETED'")), 'shared batch row completes when no session remains RUNNING');
 
   console.log('PASS: batch-level DONE/COMPLETED with per-item PASS/FAIL, failed_rules, and summary counts');
 }
