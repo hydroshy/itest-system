@@ -272,6 +272,7 @@ async function run() {
     transaction: async (work: any) => work(completionDs),
     query: async (sql: string, params: any[] = []) => {
       completionQueries.push(sql);
+if (sql.includes("status 'RUNNING' LIMIT 1")) return [];
       if (/^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT)/.test(sql)) return [];
       if (sql.includes('SELECT * FROM system_schema.device_test_batches')) {
         return [{
@@ -337,6 +338,10 @@ async function run() {
   assert.strictEqual(completionStatus.success, true);
   assert.strictEqual(completionStatus.data.status, 'COMPLETED');
   assert.strictEqual(completionStatus.data.verdict, 'DONE');
+assert(
+completionQueries.some(=> q.includes('UPDATE system_schema.device_test_batches') && q.includes("status 'COMPLETED'")),
+ 'Must complete batch row when last session completes'
+);
   assert.deepStrictEqual(completionStatus.data.summary, { totalDevices: 1, passedDevices: 1, failedDevices: 0 });
 
   // Verify traceability device was upserted
@@ -345,11 +350,11 @@ async function run() {
   );
   assert(hasTraceabilityInsert, 'Must push completed test results to traceability_manager.traceability_device');
 
-  // Verify device was deleted from device_test_registrations
-  const hasDeviceDelete = completionQueries.some(q =>
-    q.includes('DELETE FROM system_schema.device_test_registrations') && q.includes('is_reference, false) = false')
+  // Completed DUTs remain registered; batch completion preserves source records and references.
+  assert(
+    !completionQueries.some(q => /DELETE\s+FROM\s+system_schema\.device_test_registrations/i.test(q)),
+    'Must preserve device_test_registrations when a batch completes'
   );
-  assert(hasDeviceDelete, 'Must auto-delete tested DUT from system_schema.device_test_registrations upon batch completion');
 
   // --- TEST: Mixed batch (1 PASS + 1 FAIL) => batch DONE/COMPLETED, item verdicts per device ---
   const mixedItems: any[] = [
@@ -369,6 +374,7 @@ async function run() {
     transaction: async (work: any) => work(mixedDs),
     query: async (sql: string, params: any[] = []) => {
       mixedQueries.push(sql);
+if (sql.includes("status = 'RUNNING' LIMIT 1")) return [];
       if (/^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT)/.test(sql)) return [];
       if (sql.includes('SELECT * FROM system_schema.device_test_batches')) {
         return [{ id: 'batch-mixed', batch_code: 'BATCH-MIXED', created_by: 'mixed', status: 'RUNNING', started_at: testBatchFinishedAt, flow_duration_seconds: 10,        auto_check_criteria: { functionRules: [{ function_name: 'CHECKVALUE', parameter_name: 'rssi', low_threshold: -100, high_threshold: -30 }] } }];
@@ -415,7 +421,7 @@ async function run() {
   assert.strictEqual(failRule.functionName, 'CHECKVALUE');
   assert.strictEqual(failRule.parameter, 'rssi');
   assert(mixedQueries.some(q => q.includes('UPDATE system_schema.device_test_batch_sessions') && q.includes("status = 'COMPLETED'")), 'session must be persisted COMPLETED');
-  assert(!mixedQueries.some(q => q.includes('UPDATE system_schema.device_test_batches')), 'shared batch row must remain untouched');
+  assert(mixedQueries.some(=> q.includes('UPDATE system_schema.device_test_batches') && q.includes("status = 'COMPLETED'")), 'shared batch row completes when no session remains RUNNING');
 
   console.log('PASS: batch-level DONE/COMPLETED with per-item PASS/FAIL, failed_rules, and summary counts');
 }
