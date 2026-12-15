@@ -7005,7 +7005,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       const finalVerdict = 'DONE';
       const started = session.started_at ? new Date(session.started_at).getTime() : Date.now();
       const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
-      if (sessionId) await manager.query(`UPDATE system_schema.device_test_batch_sessions SET status = 'COMPLETED', verdict = $2, finished_at = $3, duration_seconds = $4, result = $5::jsonb WHERE id = $1`, [sessionId, finalVerdict, finished, elapsed, JSON.stringify({ items, simulationVars: Object.fromEntries(items.map(item => [item.dev_eui, item.simulation_vars || {}])) })]);
+      if (sessionId) await manager.query(`UPDATE system_schema.device_test_batch_sessions SET status = 'COMPLETED', verdict = $2, finished_at = $3, result = $4::jsonb WHERE id = $1`, [sessionId, finalVerdict, finished, JSON.stringify({ items, simulationVars: Object.fromEntries(items.map(item => [item.dev_eui, item.simulation_vars || {}])) })]);
 
       return {
         success: true,
@@ -7045,9 +7045,9 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         [id, session.id],
       ).catch(() => []) : [];
       const statusBase = session?.started_at || batch.started_at;
-      const elapsed = session?.duration_seconds ?? (statusBase && session?.finished_at
+      const elapsed = session?.finished_at && statusBase
         ? Math.max(0, Math.floor((new Date(session.finished_at).getTime() - new Date(statusBase).getTime()) / 1000))
-        : null);
+        : null;
 
       return {
         success: true,
@@ -8244,7 +8244,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           }
 
           const finalVerdict = 'DONE';
-          if (sessionId) await this.queryBatchTransaction(ds, `UPDATE system_schema.device_test_batch_sessions SET status = 'COMPLETED', verdict = $2, finished_at = $3, duration_seconds = $4, result = $5::jsonb WHERE id = $1`, [sessionId, finalVerdict, finished, elapsedSeconds, JSON.stringify({ items, simulationVars: Object.fromEntries(items.map(item => [item.dev_eui, item.simulation_vars || {}])) })]);
+          if (sessionId) await this.queryBatchTransaction(ds, `UPDATE system_schema.device_test_batch_sessions SET status = 'COMPLETED', verdict = $2, finished_at = $3, result = $4::jsonb WHERE id = $1`, [sessionId, finalVerdict, finished, JSON.stringify({ items, simulationVars: Object.fromEntries(items.map(item => [item.dev_eui, item.simulation_vars || {}])) })]);
           session.status = 'COMPLETED';
           session.verdict = finalVerdict;
           session.finished_at = finished;
