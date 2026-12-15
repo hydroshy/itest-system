@@ -7618,11 +7618,12 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           `SELECT bi.serial_number, b.batch_code, b.id AS batch_id
            FROM system_schema.device_test_batch_items bi
            JOIN system_schema.device_test_batches b ON bi.batch_id = b.id
-           JOIN system_schema.device_test_batch_sessions s ON s.batch_id = b.id AND s.created_by = $3 AND s.status = 'RUNNING'
+           LEFT JOIN system_schema.device_test_batch_sessions s ON s.id = bi.session_id AND s.status = 'RUNNING'
            WHERE b.status = 'RUNNING'
+             AND (bi.session_id IS NULL OR s.id IS NOT NULL)
              AND (bi.serial_number = ANY($1)
                   OR LOWER(REPLACE(COALESCE(bi.dev_eui, ''), ':', '')) = ANY($2))`,
-          [devSerials, devEuis, username],
+          [devSerials, devEuis],
         ).catch(() => []);
 
         if (busyRows && busyRows.length > 0) {
