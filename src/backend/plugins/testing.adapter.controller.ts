@@ -6726,16 +6726,15 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     return username;
   }
 
-  // Mỗi user có một session riêng cho cùng batch. Dùng session.id thay vì batch.current_session_id.
-  private async getOrCreateUserSession(manager: any, batchId: string, createdBy: string, startedAt?: Date) {
+  // Mỗi lần start là một session mới: session STOPPED/COMPLETED cũ không được drive status.
+  private async createUserSession(manager: any, batchId: string, createdBy: string, startedAt?: Date) {
     const now = startedAt || new Date();
-    const rows = await this.queryBatchTransaction(manager,
-      `SELECT * FROM system_schema.device_test_batch_sessions
-       WHERE batch_id = $1 AND created_by = $2
-       ORDER BY started_at DESC LIMIT 1 FOR UPDATE`,
+    await this.queryBatchTransaction(manager,
+      `UPDATE system_schema.device_test_batch_sessions
+          SET status = 'STOPPED', finished_at = NOW()
+        WHERE batch_id = $1 AND LOWER(created_by) = LOWER($2) AND status = 'RUNNING'`,
       [batchId, createdBy],
-    ).catch(() => []);
-    if (rows?.[0]) return rows[0];
+    );
     const created = await this.queryBatchTransaction(manager,
       `INSERT INTO system_schema.device_test_batch_sessions (batch_id, status, verdict, started_at, created_by)
        VALUES ($1, 'RUNNING', 'PENDING', $2, $3) RETURNING *`,
@@ -7596,7 +7595,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       if (batch.status === 'RUNNING') {
         const ownSessions = await this.queryBatchTransaction(ds,
           `SELECT id FROM system_schema.device_test_batch_sessions
-           WHERE batch_id = $1 AND created_by = $2 AND status = 'RUNNING' ORDER BY started_at DESC LIMIT 1`,
+           WHERE batch_id = $1 AND LOWER(created_by) = LOWER($2) AND status = 'RUNNING' ORDER BY started_at DESC LIMIT 1`,
           [id, username],
         ).catch(() => []);
         if (ownSessions.length)throw new ConflictException('Test Batch đang chạy');
@@ -7661,7 +7660,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         throw new BadRequestException('Flow có REF/SIMU: mỗi DUT phải chọn thiết bị tham chiếu với DevEUI hợp lệ');
       }
       const startedAt = new Date();
-      const session = await this.getOrCreateUserSession(ds, id, username, startedAt);
+      const session = await this.createUserSession(ds, id, username, startedAt);
       const sessionId = session.id;
       // Chỉ xoá item của session hiện tại; item session khác / legacy (session_id IS NULL) giữ nguyên.
       await this.queryBatchTransaction(ds, `DELETE FROM system_schema.device_test_batch_items WHERE batch_id = $1 AND session_id = $2`, [id, sessionId]);
