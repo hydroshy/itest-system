@@ -7621,7 +7621,9 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           `SELECT bi.serial_number, b.batch_code, b.id AS batch_id
            FROM system_schema.device_test_batch_items bi
            JOIN system_schema.device_test_batches b ON bi.batch_id = b.id
+           JOIN system_schema.device_test_batch_sessions s ON s.id = bi.session_id AND s.batch_id = b.id
            WHERE b.status = 'RUNNING'
+             AND s.status = 'RUNNING'
              AND (bi.serial_number = ANY($1)
                   OR LOWER(REPLACE(COALESCE(bi.dev_eui, ''), ':', '')) = ANY($2))`,
           [devSerials, devEuis],
