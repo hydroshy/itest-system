@@ -6756,6 +6756,22 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     return { session: rows?.[0] || null, username };
   }
 
+  private async finalizeBatchIfIdle(manager: any, batchId: string, finishedAt: any) {
+    const active = await this.queryBatchTransaction(manager,
+      `SELECT id FROM system_schema.device_test_batch_sessions
+       WHERE batch_id = $1 AND status = 'RUNNING' LIMIT 1`,
+      [batchId],
+    ).catch(() => []);
+    if (active && active.length > 0) return;
+    await this.queryBatchTransaction(manager,
+      `UPDATE system_schema.device_test_batches
+       SET status = 'COMPLETED', verdict = 'DONE',
+           finished_at = COALESCE(finished_at, $2), updated_at = NOW()
+       WHERE id = $1 AND status = 'RUNNING'`,
+      [batchId, finishedAt],
+    ).catch(() => undefined);
+  }
+
   @Get(['api/plugins/testing/test-batches/running', 'api/v1/plugins/testing/test-batches/running'])
   @UseGuards(JwtAuthGuard)
   async getRunningTestBatch(@Req() request: any) {
@@ -7001,11 +7017,12 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         }
       }
 
-      // Per-user session owns completion state; batch row must not change.
+      // Per-user session owns completion state; batch row completes when no session remains RUNNING.
       const finalVerdict = 'DONE';
       const started = session.started_at ? new Date(session.started_at).getTime() : Date.now();
       const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
       if (sessionId) await manager.query(`UPDATE system_schema.device_test_batch_sessions SET status = 'COMPLETED', verdict = $2, finished_at = $3, result = $4::jsonb WHERE id = $1`, [sessionId, finalVerdict, finished, JSON.stringify({ items, simulationVars: Object.fromEntries(items.map(item => [item.dev_eui, item.simulation_vars || {}])) })]);
+      await this.finalizeBatchIfIdle(manager, id, finished);
 
       return {
         success: true,
@@ -8245,6 +8262,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
 
           const finalVerdict = 'DONE';
           if (sessionId) await this.queryBatchTransaction(ds, `UPDATE system_schema.device_test_batch_sessions SET status = 'COMPLETED', verdict = $2, finished_at = $3, result = $4::jsonb WHERE id = $1`, [sessionId, finalVerdict, finished, JSON.stringify({ items, simulationVars: Object.fromEntries(items.map(item => [item.dev_eui, item.simulation_vars || {}])) })]);
+          await this.finalizeBatchIfIdle(ds, id, finished);
           session.status = 'COMPLETED';
           session.verdict = finalVerdict;
           session.finished_at = finished;
