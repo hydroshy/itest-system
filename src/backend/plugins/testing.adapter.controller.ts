@@ -7217,13 +7217,13 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     }
   }
 
-  private async executeSimulationFlow(id: string, blocks: any[], devices: any[], startedAt?: string) {
+  private async executeSimulationFlow(id: string, blocks: any[], devices: any[], sessionId: string, username: string, startedAt?: string) {
     if (!blocks.length) return;
     const ds = typeof this.databaseService?.getDataSourceForTable === 'function' ? this.databaseService.getDataSourceForTable('devices') : null;
     const sharedDownlinks = new Map<string, Promise<void>>();
     await Promise.all(devices.map(async device => {
       try {
-        await this.executeSimulationFlowForDevice(id, blocks, device, devices, sharedDownlinks, startedAt);
+      await this.executeSimulationFlowForDevice(id, blocks, device, devices, sharedDownlinks, sessionId, username, startedAt);
       } catch (error: any) {
         this.logger.error(`[FlowSimulation] DUT ${device.devEui || device.dev_eui || device.serialNumber || device.serial_number}: ${error.message}`);
         await ds.query(`UPDATE system_schema.device_test_batch_items
@@ -7234,7 +7234,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     }));
   }
 
-  private async executeSimulationFlowForDevice(id: string, blocks: any[], device: any, devices: any[], sharedDownlinks: Map<string, Promise<void>>, startedAt?: string) {
+  private async executeSimulationFlowForDevice(id: string, blocks: any[], device: any, devices: any[], sharedDownlinks: Map<string, Promise<void>>, sessionId: string, username: string, startedAt?: string) {
     const ds = typeof this.databaseService?.getDataSourceForTable === 'function' ? this.databaseService.getDataSourceForTable('devices') : null;
     const repo = this.databaseService.getRepositoryForTable('network_servers', ChirpstackNetworkServerEntity);
     const server = blocks.some(b => ['downlink', 'clear_downlink'].includes(b.functionType))
@@ -7348,8 +7348,13 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     };
 
     for (const block of blocks) {
-      const rows = await ds.query('SELECT status, started_at FROM system_schema.device_test_batches WHERE id = $1', [id]);
-      if (rows[0]?.status !== 'RUNNING' || (startedAt && new Date(rows[0].started_at).toISOString() !== startedAt)) return;
+      const rows = await ds.query(
+        `SELECT status, started_at FROM system_schema.device_test_batch_sessions
+         WHERE id = $1 AND batch_id = $2 AND LOWER(created_by) = LOWER($3)`,
+        [sessionId, id, username],
+      );
+      if (rows[0]?.status !== 'RUNNING') return;
+      if (startedAt && rows[0].started_at && new Date(rows[0].started_at).toISOString() !== startedAt) return;
 
       if (block.functionType === 'delay') {
         await new Promise(resolve => setTimeout(resolve, (block.delaySeconds || 0) * 1000));
@@ -7743,7 +7748,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         },
       };
       });
-      void this.executeSimulationFlow(id, flowBlocks, body.devices, result.data.startedAt).catch(error =>
+    void this.executeSimulationFlow(id, flowBlocks, body.devices, result.data.sessionId, this.currentBatchUser(request), result.data.startedAt).catch(error =>
         this.logger.error(`Flow Simulation batch error: ${error.message}`));
       return result;
     } catch (error: any) {

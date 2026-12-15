@@ -331,8 +331,8 @@ async function runTests() {
   let packetTime = new Date();
   const execMockDs: any = {
     query: async (sql: string, params: any[]) => {
-      if (sql.includes('SELECT status, started_at FROM system_schema.device_test_batches')) {
-        return [{ status: 'RUNNING', started_at: activeStart }];
+      if (sql.includes('SELECT status, started_at FROM system_schema.device_test_batch_sessions')) {
+        return [{ status: 'RUNNING', started_at: activeStart, created_by: 'alice' }];
       }
       if (sql.includes('SET simulation_vars')) {
         savedSimVars = JSON.parse(params[2] || '{}');
@@ -369,7 +369,7 @@ async function runTests() {
     { functionType: 'device_auto_check' },
   ];
 
-  await (controller as any).executeSimulationFlow('batch-simu-123', execFlowBlocks, [{ devEui: '0004A30B001F0001' }], mockNow);
+  await (controller as any).executeSimulationFlow('batch-simu-123', execFlowBlocks, [{ devEui: '0004A30B001F0001' }], 's-calib', 'alice', mockNow);
 
   assert.strictEqual(savedSimVars['x1'], 25); // (24 + 26) / 2 = 25
   assert.strictEqual(savedSimVars['slope_a'], 4); // (100 - 0) / (50 - 25) = 4
@@ -385,7 +385,7 @@ async function runTests() {
   await (controller as any).executeSimulationFlow('batch-simu-123', [
     { functionType: 'wait_until_offset', offsetSeconds: 0.1 },
     { functionType: 'average', targetDevice: 'DUT', metric: 'temperature', outputVar: 'after_wait' },
-  ], [{ devEui: '0004A30B001F0001' }], offsetStart);
+  ], [{ devEui: '0004A30B001F0001' }], 's-calib', 'alice', offsetStart);
   assert.ok(Date.now() >= offsetReached - 20, 'wait_until_offset must hold the flow until its scheduled time');
   assert.strictEqual(savedSimVars.after_wait, 25);
   activeStart = mockNow;
@@ -394,7 +394,7 @@ async function runTests() {
   savedSimVars = {};
   await (controller as any).executeSimulationFlow('batch-simu-123', [
     { functionType: 'calculate_linear', point1X: 0, point1Y: 0, point2X: 10, point2Y: 20, coeffAVar: 'builder_a', coeffBVar: 'builder_b' },
-  ], [{ devEui: '0004A30B001F0001' }], mockNow);
+  ], [{ devEui: '0004A30B001F0001' }], 's-calib', 'alice', mockNow);
   assert.strictEqual(savedSimVars['builder_a'], 2);
   assert.strictEqual(savedSimVars['builder_b'], 0);
 
@@ -402,7 +402,7 @@ async function runTests() {
   await (controller as any).executeSimulationFlow('batch-simu-123', [
     { functionType: 'average', targetDevice: 'DUT', metric: 'temperature', outputVar: 'x1' },
     { functionType: 'calculate_linear', point1X: '{{x1}}', point1Y: 0, point2X: 50, point2Y: 100 },
-  ], [{ devEui: '0004A30B001F0001' }, { devEui: '0004A30B001F0002' }], mockNow);
+  ], [{ devEui: '0004A30B001F0001' }, { devEui: '0004A30B001F0002' }], 's-calib', 'alice', mockNow);
   assert.strictEqual(perDeviceVars['0004a30b001f0001'].x1, 25);
   assert.strictEqual(perDeviceVars['0004a30b001f0001'].a, 4);
   assert.strictEqual(perDeviceVars['0004a30b001f0002'].x1, 35);
@@ -410,7 +410,7 @@ async function runTests() {
   failures.length = 0;
   await (controller as any).executeSimulationFlow('batch-simu-123', [
     { functionType: 'average', targetDevice: 'DUT', metric: 'temperature', outputVar: 'per_dut_x' },
-  ], [{ devEui: '0004A30B001F0003' }, { devEui: '0004A30B001F0002' }], mockNow);
+  ], [{ devEui: '0004A30B001F0003' }, { devEui: '0004A30B001F0002' }], 's-calib', 'alice', mockNow);
   assert.deepStrictEqual(failures, ['0004a30b001f0003']);
   assert.strictEqual(perDeviceVars['0004a30b001f0002'].per_dut_x, 35);
 
@@ -418,17 +418,17 @@ async function runTests() {
   await (controller as any).executeSimulationFlow('batch-simu-123', [
     { functionType: 'calculate_linear', point1X: 20, point1Y: 0, point2X: 20, point2Y: 100 },
     { functionType: 'convert_to_hex', sourceVar: 'a', outputVar: 'a_hex' },
-  ], [{ devEui: '0004A30B001F0001' }], mockNow);
+  ], [{ devEui: '0004A30B001F0001' }], 's-calib', 'alice', mockNow);
   assert.deepStrictEqual(failures, ['0004a30b001f0001']);
   assert.match(failureErrors.at(-1), /hai giá trị X trùng nhau/);
 
   await (controller as any).executeSimulationFlow('batch-simu-123', [
     { functionType: 'average', targetDevice: 'DUT', metric: 'missing_metric', outputVar: 'missing_x' },
-  ], [{ devEui: '0004A30B001F0001' }], mockNow);
+  ], [{ devEui: '0004A30B001F0001' }], 's-calib', 'alice', mockNow);
   assert.ok(failures.includes('0004a30b001f0001'));
   await (controller as any).executeSimulationFlow('batch-simu-123', [
     { functionType: 'average', targetDevice: 'UNKNOWN_DEVICE', metric: 'temperature', outputVar: 'wrong_target' },
-  ], [{ devEui: '0004A30B001F0002' }], mockNow);
+  ], [{ devEui: '0004A30B001F0002' }], 's-calib', 'alice', mockNow);
   assert.ok(failures.includes('0004a30b001f0002'));
 
   const originalFetch = globalThis.fetch;
@@ -443,13 +443,13 @@ async function runTests() {
     await (controller as any).executeSimulationFlow('batch-simu-123', [
       { functionType: 'downlink', targetDevice: '0004A30B001F0009', payloadHex: 'AA' },
       { functionType: 'downlink', targetDevice: 'DUT', payloadHex: 'BB' },
-    ], [{ devEui: '0004A30B001F0001' }, { devEui: '0004A30B001F0002' }], mockNow);
+    ], [{ devEui: '0004A30B001F0001' }, { devEui: '0004A30B001F0002' }], 's-calib', 'alice', mockNow);
     assert.deepStrictEqual(queueCalls.map(c => c.eui).sort(), ['0004A30B001F0001', '0004A30B001F0002', '0004A30B001F0009']);
     queueCalls.length = 0;
     await (controller as any).executeSimulationFlow('batch-simu-123', [
       { functionType: 'average', targetDevice: 'DUT', metric: 'temperature', outputVar: 'x' },
       { functionType: 'downlink', targetDevice: '0004A30B001F0002', payloadHex: '{{x}}' },
-    ], [{ devEui: '0004A30B001F0001' }, { devEui: '0004A30B001F0002' }], mockNow);
+    ], [{ devEui: '0004A30B001F0001' }, { devEui: '0004A30B001F0002' }], 's-calib', 'alice', mockNow);
     assert.deepStrictEqual(queueCalls, [{ eui: '0004A30B001F0002', payload: Buffer.from('35', 'hex').toString('base64') }]);
     queueCalls.length = 0;
     await (controller as any).executeSimulationFlow('batch-simu-123', [
@@ -459,7 +459,7 @@ async function runTests() {
       { functionType: 'convert_to_hex', sourceVar: 'b', outputVar: 'b_hex' },
       { functionType: 'downlink', targetDevice: 'DUT', payloadHex: '4E04{{a_hex}}0005' },
       { functionType: 'downlink', targetDevice: 'DUT', payloadHex: '5004{{b_hex}}0005' },
-    ], [{ devEui: '0004A30B001F0001' }, { devEui: '0004A30B001F0002' }], mockNow);
+    ], [{ devEui: '0004A30B001F0001' }, { devEui: '0004A30B001F0002' }], 's-calib', 'alice', mockNow);
     const expectedQueue = [
       ['0004A30B001F0001', 4, -100],
       ['0004A30B001F0002', 6.666667, -233.333345],
