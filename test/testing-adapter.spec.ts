@@ -332,6 +332,7 @@ const mockServers: any[] = [
 
 const mockBatches: any[] = [];
 const mockBatchItems: any[] = [];
+const mockSessions: any[] = [];
 
 const mockDatabaseService: any = {
   getRepositoryForTable: (tableName: string) => {
@@ -381,8 +382,63 @@ const mockDatabaseService: any = {
         }
         return list;
       }
+      if (sql.includes('bi.serial_number, b.batch_code')) {
+        // Guard "thiết bị đang chạy ở test batch khác" (startTestBatch).
+        // Query này JOIN cả device_test_batch_items lẫn device_test_batch_sessions,
+        // nên phải xử lý TRƯỚC nhánh device_test_batch_sessions bên dưới.
+        const [serials, euis] = (params || []) as any[];
+        const normEuis = Array.isArray(euis) ? euis.map((e: any) => String(e || '').toLowerCase()) : [];
+        return mockBatchItems
+          .filter((i: any) => {
+            const batch = mockBatches.find((b: any) => b.id === i.batch_id);
+            if (!batch || batch.status !== 'RUNNING') return false;
+            if (Array.isArray(serials) && serials.includes(i.serial_number)) return true;
+            const itemEui = String(i.dev_eui || '').toLowerCase();
+            return !!itemEui && normEuis.includes(itemEui);
+          })
+          .map((i: any) => {
+            const batch = mockBatches.find((b: any) => b.id === i.batch_id);
+            return {
+              serial_number: i.serial_number,
+              batch_code: batch?.batch_code || 'MOCK-BATCH',
+              batch_id: batch?.id,
+            };
+          });
+      }
       if (sql.includes('device_test_batch_sessions')) {
-        return [{ id: '11111111-2222-3333-4444-555555555555' }];
+        // Session của test batch: INSERT / SELECT / UPDATE status.
+        if (sql.trimStart().startsWith('INSERT INTO system_schema.device_test_batch_sessions')) {
+          const created = {
+            id: '11111111-2222-3333-4444-555555555555',
+            batch_id: params[0],
+            status: 'RUNNING',
+            verdict: 'PENDING',
+            created_by: params[2],
+            started_at: params[1] || new Date(),
+          };
+          mockSessions.push(created);
+          return [created];
+        }
+        if (sql.trimStart().startsWith('UPDATE system_schema.device_test_batch_sessions')) {
+          mockSessions.forEach((s: any) => {
+            if (sql.includes('WHERE id = $1') && params[0] && s.id !== params[0]) return;
+            if (sql.includes('batch_id = $1') && params[0] && s.batch_id !== params[0]) return;
+            if (sql.includes('LOWER(created_by) = LOWER($2)') && params[1] && s.created_by
+              && s.created_by.toLowerCase() !== String(params[1]).toLowerCase()) return;
+            if (sql.includes("status = 'RUNNING'") && s.status !== 'RUNNING') return;
+            s.status = 'STOPPED';
+          });
+          return [];
+        }
+        return mockSessions
+          .filter((s: any) => {
+            if (s.batch_id && params[0] && sql.includes('batch_id = $1') && s.batch_id !== params[0]) return false;
+            if (sql.includes('LOWER(created_by) = LOWER($2)') && params[1] && s.created_by
+              && s.created_by.toLowerCase() !== String(params[1]).toLowerCase()) return false;
+            if (sql.includes("status = 'RUNNING'") && s.status !== 'RUNNING') return false;
+            return true;
+          })
+          .map((s: any) => ({ ...s }));
       }
       if (sql.includes('device_test_batches') && !sql.includes('device_test_batch_items')) {
         if (sql.includes('INSERT INTO system_schema.device_test_batches')) {
@@ -485,6 +541,7 @@ const mockRealtimeService: any = {
 
 async function runTests() {
   mockBatches.length = 0;
+  mockSessions.length = 0;
   mockBatchItems.length = 0;
   const controller = new TestingAdapterController(mockDatabaseService, mockRealtimeService);
 
