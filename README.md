@@ -5,7 +5,7 @@
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-blue.svg)](https://www.postgresql.org/)
 [![pnpm](https://img.shields.io/badge/pnpm-10.x-yellow.svg)](https://pnpm.io/)
 
-Lõi ứng dụng trung tâm (**Micro-kernel Core Backbone**) của hệ sinh thái **ITEST Universal IoT & Industrial Communication Platform**. Repo này chứa **backend NestJS** (`src/`) + **host shell Vue 3** (`system-frontend/`) + **gói SDK FE** (`packages/frontend-sdk/`).
+Lõi ứng dụng trung tâm (**Micro-kernel Core Backbone**) của hệ sinh thái **ITEST Universal IoT & Industrial Communication Platform**. Repo này chứa **backend NestJS** (`src/`) + **gói SDK FE** (`packages/frontend-sdk/`). Giao diện web độc lập nằm ở [`itest-frontend`](../itest-frontend/README.md); core chỉ phục vụ các trang HTML nhúng tối thiểu (`/login`, `/control-panel`…) từ `src/views/`.
 
 Theo nguyên tắc **Micro-kernel Tối Giản** và **Backbone Stability Rule**, lõi **không** chứa logic của bất kỳ giao thức hay nghiệp vụ phần cứng nào. Toàn bộ Modbus RTU/TCP, MQTT, LoRaWAN… nằm ở [`itest-plugins`](../itest-plugins/README.md).
 
@@ -21,10 +21,7 @@ Theo nguyên tắc **Micro-kernel Tối Giản** và **Backbone Stability Rule**
         │  │  (src/)          │  │  Plugin lifecycle · Realtime WS
         │  └──────────────────┘  │
         │  ┌──────────────────┐  │
-        │  │  system-frontend │  │  Host Shell Vue 3 (micro-frontend host)
-        │  └──────────────────┘  │
-        │  ┌──────────────────┐  │
-        │  │ packages/        │  │  @platform/frontend-sdk
+        │  │  packages/        │  │  @platform/frontend-sdk
         │  │  frontend-sdk    │  │
         │  └──────────────────┘  │
         └──────┬─────────┬───────┘
@@ -45,7 +42,7 @@ Theo nguyên tắc **Micro-kernel Tối Giản** và **Backbone Stability Rule**
 |---|---|
 | → `itest-plugins` | Lõi **không** chứa protocol logic. Plugin được đăng ký qua API `POST /api/v1/plugins/register` / `install-url` / `upload`, lưu bundle trong `storage/plugins/` (runtime dir), metadata vào bảng `core_plugins`, audit vào `plugin_audit_logs`. |
 | → `itest-database` | Core chỉ ghi/đọc `system_schema` bằng user `itest_system_user`. Bảng của plugin nằm ở schema khác và được truy cập qua lớp adapter trong `src/backend/plugins/*.adapter.controller.ts`. |
-| → `itest-frontend` | `itest-frontend` là shell web độc lập; `system-frontend/` trong repo này là host shell **legacy/host** đi kèm core (Vue 3 + Element Plus + Vitest). |
+| → `itest-frontend` | `itest-frontend` là **UI duy nhất** của hệ sinh thái (Vue 3 + Tailwind/daisyUI). Core chỉ phục vụ các trang HTML nhúng tối thiểu từ `src/views/` — **không còn host shell Vue riêng** (đã gỡ `system-frontend/`, xem UI-01). |
 | → `itest-ops-agent` | Core **chỉ redirect** `GET /ops` → `http://<host>:3099/manager`. Chưa có mã heartbeat/metrics trong `src/` (CON-05). |
 
 ---
@@ -59,7 +56,7 @@ Theo nguyên tắc **Micro-kernel Tối Giản** và **Backbone Stability Rule**
 | PostgreSQL | 17 | `itest-database`, schema `system_schema` |
 | Docker + Compose | chỉ khi triển khai container | `docker-compose.yml` |
 
-> **Lưu ý (BLD-14):** repo có **cả** `package-lock.json` **và** `pnpm-lock.yaml`, còn `Dockerfile` lại dùng `npm ci`. Tài liệu này chọn **pnpm** (đồng bộ `system-frontend/` và `packages/frontend-sdk/`); trạng thái lệch của Dockerfile ghi ở §9.
+> **Lưu ý (BLD-14):** repo có **cả** `package-lock.json` **và** `pnpm-lock.yaml`, còn `Dockerfile` lại dùng `npm ci`. Tài liệu này chọn **pnpm**.
 
 `package.json` không có trường `engines`.
 
@@ -87,19 +84,7 @@ itest-system/
 │   ├── common/                  # Guards (jwt-auth, permissions) + decorators (@Roles, @Permissions)
 │   ├── frontend/                # Controller + pages render server-side (login/dashboard/control-panel)
 │   └── views/                   # Template engine + templates/control-panel
-├── system-frontend/             # Host Shell Vue 3 (legacy host của core)
-│   ├── src/
-│   │   ├── __tests__/           # 3 file Vitest spec (11 test)
-│   │   ├── components/shared/   # ExtensionSlot, PermissionGuard, StatusBadge, MetricCard…
-│   │   ├── composables/         # useAuth, usePermissions, usePlugins, useTenant
-│   │   ├── layouts/             # AppLayout, SidebarNav, TopNavbar, BreadcrumbBar
-│   │   ├── plugins/             # 4 plugin mẫu (diagnostics-explorer, hello-world,
-│   │   │                        #   serial-terminal, telemetry-monitor)
-│   │   ├── router/ stores/ services/
-│   │   └── views/               # Dashboard, DeviceList, Login, NotFound, PluginManager
-│   ├── Dockerfile  nginx.conf  vite.config.ts  vitest.config.ts
-│   └── package.json             # @itest/frontend-shell
-├── packages/frontend-sdk/       # @platform/frontend-sdk — UI contract cho micro-frontend
+├── packages/frontend-sdk/       # @platform/frontend-sdk — UI contract (legacy, CON-03)
 ├── public/                      # static assets (images, vendor)
 ├── test/                        # 30 file *.spec.ts (10 được nối vào script test)
 ├── .env.example  .env.docker
@@ -118,7 +103,7 @@ itest-system/
 3. **Plugin lifecycle** (`src/backend/plugins/`) — validate manifest (`plugin-manifest.interface.ts`: `RemotePluginManifest`, `PluginSandboxPolicy`, `uiExtensions`), kiểm tra SRI sha256 (`plugin-manager.service.ts:211-213, 539-551`), các trạng thái `INSTALL / ENABLE / DISABLE / UNINSTALL / CONFIG_CHANGE` (`plugin-manager.service.ts:394-478`), ghi `plugin_audit_logs`, phát WebSocket event (`plugin:installed`, `plugin:enabled`, `plugin:disabled`, `plugin:uninstalled`, `plugin:updated`).
 4. **Unified device model** — entity `unified-device`, `unified-telemetry` trong `src/backend/core-models/`.
 5. **Realtime** (`src/backend/realtime/`) — Socket.IO gateway + REST `/api/realtime`.
-6. **Host shell** (`system-frontend/`) — Vue 3 SPA nạp micro-frontend plugin động, `ExtensionSlot`, `PermissionGuard`.
+6. **Trang HTML nhúng tối thiểu** (`src/views/`, `src/frontend/`) — `/login`, `/control-panel`, `/dashboard`, `/ops` do `app.controller.ts` / `frontend.controller.ts` phục vụ. Giao diện đầy đủ nằm ở [`itest-frontend`](../itest-frontend/README.md).
 
 **24 entity TypeScript** nằm ở `src/backend/core-models/` (plugin, plugin-audit-log, unified-device, unified-telemetry, device-packet, decoder-script, memmap-*, finalconfig-*, preconfig-*, traceability-*, gateway-test-session, so-test-batch, testing-device, rd-testing-device, device-autocheck-profile, chirpstack-network-server) + **3 entity IAM** trong `src/backend/identity/modules/` (user, role, permission).
 
@@ -145,7 +130,7 @@ itest-system/
 ### 6.1 Backend Core
 
 ```bash
-# 1. cài dependency (workspace gồm cả system-frontend)
+# 1. cài dependency
 CI=true pnpm install
 
 # 2. cấu hình biến môi trường
@@ -160,26 +145,14 @@ pnpm run start:dev
 
 # 4. build production
 pnpm run build          # nest build
-pnpm run build:all      # nest build + build system-frontend
 pnpm run start:prod     # node dist/main.js
 ```
 
-Các script khác trong `package.json`: `start`, `start:debug`, `check-db` (`ts-node src/check-db.ts` — **file này không tồn tại** trong `src/`, lệnh sẽ fail), `lint`, `format`.
+Các script khác trong `package.json`: `start`, `start:debug`, `check-db` (`ts-node src/check-db.ts` — **file này không tồn tại** trong `src/`, lệnh sẽ fail — TST-06), `lint`, `format`.
 
-### 6.2 Host Shell `system-frontend/`
+### 6.2 Giao diện web
 
-```bash
-cd system-frontend
-CI=true pnpm install --ignore-workspace   # shell là package riêng, không thuộc workspace gốc
-pnpm run dev        # http://localhost:5173, proxy /api và /socket.io → localhost:3000
-pnpm run preview    # http://localhost:4173 (vite mặc định)
-pnpm run build      # vue-tsc && vite build → dist/
-```
-
-> Host shell phụ thuộc `@platform/frontend-sdk` (`file:../packages/frontend-sdk`). Phải build SDK **trước** khi build/test shell:
-> ```bash
-> cd packages/frontend-sdk && CI=true pnpm install --ignore-workspace && pnpm run build
-> ```
+UI đầy đủ nằm ở repo [`itest-frontend`](../itest-frontend/README.md) (Vue 3 + Tailwind/daisyUI). Core **không còn** host shell Vue riêng — thư mục `system-frontend/` đã được gỡ (UI-01). Các route HTML tối thiểu (`/login`, `/control-panel`, `/ops`…) do `src/views/` + `app.controller.ts` phục vụ ngay trên cổng 3000.
 
 ---
 
@@ -224,19 +197,7 @@ ENT_EXIT=0
 
 > **Lịch sử lỗi TST-05 (đã sửa):** trước đây `pnpm test` **fail** ở `test/testing-adapter.spec.ts` với `BadRequestException: Thiết bị đang chạy test batch: undefined (đang chạy ở batch undefined)` — mock `query()` trả chung một row `{ id }` cho mọi SQL chứa `device_test_batch_sessions`, nên guard `startTestBatch` (`src/backend/plugins/testing.adapter.controller.ts:7656`) đọc `r.batch_code` → `undefined`. Đã tách mock theo từng câu SQL (busy-batch JOIN, INSERT/SELECT/UPDATE session) trên branch `fix/testing-mock`; **PR docs này không sửa mã nguồn**.
 
-### 7.1 Test của Host Shell
-
-```bash
-cd system-frontend && pnpm test
-```
-
-```
- Test Files  3 passed (3)
-      Tests  11 passed (11)
-   Duration  1.56s
-```
-
-### 7.2 Spec chưa nằm trong script (TST-01)
+### 7.1 Spec chưa nằm trong script (TST-01)
 
 `test/` có **30 file** `*.spec.ts`, nhưng script `test` + `test:entities` chỉ nối **10**. 20 file sau **không** được chạy bởi `pnpm test`:
 
@@ -291,7 +252,6 @@ docker compose logs -f backend       # container: itest_core_backend
 
 | Mã | Vấn đề (theo sổ `/opt/data/projects/itest/COORDINATION-issues.md`) |
 |---|---|
-| BLD-04 | `system-frontend/nginx.conf:17,30` proxy `http://app:3000` — không có service/container tên `app` trong bất kỳ compose nào (core dùng `backend` / `itest_core_backend`) |
 | BLD-05 | Healthcheck compose gọi `curl -f http://localhost:3000/api/plugins` — route thật là `/api/v1/plugins`; `Dockerfile` healthcheck gọi `/login` |
 | BLD-06 | `docker-compose.yml:3` còn `version: '3.8'` (obsolete); network `itest-network` là `external: true` → phải `docker network create` trước |
 | BLD-14 | Repo dùng pnpm nhưng `Dockerfile` chạy `npm ci` (có cả `package-lock.json` lẫn `pnpm-lock.yaml`) |
@@ -302,6 +262,8 @@ docker compose logs -f backend       # container: itest_core_backend
 | TST-01 | 20/30 spec chưa nối vào script `test` |
 | — | Script `check-db` trỏ `src/check-db.ts` — file này **không tồn tại** |
 | TST-05 | *(đã sửa ở branch `fix/testing-mock`)* `pnpm test` fail ở `testing-adapter.spec.ts` do mock SQL thiếu `batch_code` — xem §7 |
+| UI-01 | *(đã gỡ trong nhánh này)* `system-frontend/` (Vue 3 + Element Plus, 50 file tracked, 239M) **không ai serve** — script `build:frontend`/`build:all` và Dockerfile riêng không được compose dùng. Đã xóa; giữ nguyên trang HTML nhúng `src/views/` đang chạy thật. EL-03 tự động biến mất cùng thư mục. |
+| — | `app.controller.ts` và `frontend.controller.ts` trùng 7 route (`/login`, `/dashboard`, `/control-panel`, `/reset-session`, `/auth/clear-session`, `/manager`, `/ops`) — cả 2 cùng đăng ký. Chưa gộp (phương án 2, nhánh riêng). |
 
 ---
 
