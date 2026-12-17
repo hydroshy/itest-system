@@ -2,8 +2,8 @@ import { Controller, Get, Post, Req, Res } from '@nestjs/common';
 import { ApiExcludeEndpoint, ApiTags } from '@nestjs/swagger';
 import { JwtService } from '@nestjs/jwt';
 import { Request, Response } from 'express';
-import { LOGIN_HTML } from './pages/login.page';
-import { CONTROL_PANEL_HTML } from './pages/control-panel.page';
+import { LOGIN_HTML } from '../views/login.view';
+import { CONTROL_PANEL_HTML } from '../views/control-panel.view';
 
 @ApiTags('Frontend Presentation Layer')
 @Controller()

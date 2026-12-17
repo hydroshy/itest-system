@@ -3,9 +3,12 @@
  * Contains all client-side pages and SPA templates.
  */
 
-// Pages
-export { LOGIN_HTML } from './pages/login.page';
-export { DASHBOARD_HTML } from './pages/dashboard.page';
-export { CONTROL_PANEL_HTML } from './pages/control-panel.page';
+// Canonical server-rendered views (single source of truth).
+// The intermediate `pages/*.page.ts` re-export layer was removed: it only
+// forwarded to these, so every consumer now imports the view directly.
+export { LOGIN_HTML } from '../views/login.view';
+export { CONTROL_PANEL_HTML } from '../views/control-panel.view';
+// DASHBOARD_HTML was an alias of CONTROL_PANEL_HTML (same SPA).
+export { CONTROL_PANEL_HTML as DASHBOARD_HTML } from '../views/control-panel.view';
 
 

@@ -71,7 +71,7 @@ itest-system/
 ├── src/
 │   ├── main.ts                  # Bootstrap NestJS: env validation, CORS, Swagger, static
 │   ├── app.module.ts            # Root module (FrontendModule + BackendModule)
-│   ├── app.controller.ts        # Trang server-render: /, /login, /dashboard, /ops…
+│   ├── frontend/                # Controller HTML nhúng (frontend.controller.ts) + module
 │   ├── backend/
 │   │   ├── backend.module.ts     # Aggregator: Database/Identity/Realtime/PluginManagement
 │   │   ├── backend-diagnostics.controller.ts
@@ -103,7 +103,7 @@ itest-system/
 3. **Plugin lifecycle** (`src/backend/plugins/`) — validate manifest (`plugin-manifest.interface.ts`: `RemotePluginManifest`, `PluginSandboxPolicy`, `uiExtensions`), kiểm tra SRI sha256 (`plugin-manager.service.ts:211-213, 539-551`), các trạng thái `INSTALL / ENABLE / DISABLE / UNINSTALL / CONFIG_CHANGE` (`plugin-manager.service.ts:394-478`), ghi `plugin_audit_logs`, phát WebSocket event (`plugin:installed`, `plugin:enabled`, `plugin:disabled`, `plugin:uninstalled`, `plugin:updated`).
 4. **Unified device model** — entity `unified-device`, `unified-telemetry` trong `src/backend/core-models/`.
 5. **Realtime** (`src/backend/realtime/`) — Socket.IO gateway + REST `/api/realtime`.
-6. **Trang HTML nhúng tối thiểu** (`src/views/`, `src/frontend/`) — `/login`, `/control-panel`, `/dashboard`, `/ops` do `app.controller.ts` / `frontend.controller.ts` phục vụ. Giao diện đầy đủ nằm ở [`itest-frontend`](../itest-frontend/README.md).
+6. **Trang HTML nhúng tối thiểu** (`src/views/`, `src/frontend/`) — `/login`, `/control-panel`, `/dashboard`, `/ops` do **một** controller duy nhất `src/frontend/frontend.controller.ts` phục vụ (đã gộp `app.controller.ts` — xem UI-01). Giao diện đầy đủ nằm ở [`itest-frontend`](../itest-frontend/README.md).
 
 **24 entity TypeScript** nằm ở `src/backend/core-models/` (plugin, plugin-audit-log, unified-device, unified-telemetry, device-packet, decoder-script, memmap-*, finalconfig-*, preconfig-*, traceability-*, gateway-test-session, so-test-batch, testing-device, rd-testing-device, device-autocheck-profile, chirpstack-network-server) + **3 entity IAM** trong `src/backend/identity/modules/` (user, role, permission).
 
@@ -152,7 +152,7 @@ Các script khác trong `package.json`: `start`, `start:debug`, `check-db` (`ts-
 
 ### 6.2 Giao diện web
 
-UI đầy đủ nằm ở repo [`itest-frontend`](../itest-frontend/README.md) (Vue 3 + Tailwind/daisyUI). Core **không còn** host shell Vue riêng — thư mục `system-frontend/` đã được gỡ (UI-01). Các route HTML tối thiểu (`/login`, `/control-panel`, `/ops`…) do `src/views/` + `app.controller.ts` phục vụ ngay trên cổng 3000.
+UI đầy đủ nằm ở repo [`itest-frontend`](../itest-frontend/README.md) (Vue 3 + Tailwind/daisyUI). Core **không còn** host shell Vue riêng — thư mục `system-frontend/` đã được gỡ (UI-01). Các route HTML tối thiểu (`/login`, `/control-panel`, `/ops`…) do `src/views/` + `src/frontend/frontend.controller.ts` phục vụ ngay trên cổng 3000.
 
 ---
 
@@ -256,7 +256,7 @@ docker compose logs -f backend       # container: itest_core_backend
 | BLD-06 | `docker-compose.yml:3` còn `version: '3.8'` (obsolete); network `itest-network` là `external: true` → phải `docker network create` trước |
 | BLD-14 | Repo dùng pnpm nhưng `Dockerfile` chạy `npm ci` (có cả `package-lock.json` lẫn `pnpm-lock.yaml`) |
 | CON-01 | Repo **không có file `LICENSE`** dù `package.json` ghi MIT → đã bỏ badge giấy phép, chờ user chốt |
-| CON-05 | `OPS_AGENT_URL` khai trong compose nhưng `grep -rn OPS_AGENT src` = 0 hit. Core **chỉ** redirect `GET /ops` → `:3099/manager` (`src/app.controller.ts:115-119`), không có heartbeat/metrics |
+| CON-05 | `OPS_AGENT_URL` khai trong compose nhưng `grep -rn OPS_AGENT src` = 0 hit. Core **chỉ** redirect `GET /ops` → `:3099/manager` (`src/frontend/frontend.controller.ts`), không có heartbeat/metrics |
 | CON-10 | README cũ liệt kê 5 entity (thực tế 24 + 3 IAM); `db-routing.config.json` chỉ có 1 connection |
 | SEC-04 | `ecosystem.config.js` hardcode `JWT_SECRET` → cần chuyển sang `process.env` |
 | TST-01 | 20/30 spec chưa nối vào script `test` |
@@ -264,7 +264,7 @@ docker compose logs -f backend       # container: itest_core_backend
 | TST-05 | *(đã sửa ở branch `fix/testing-mock`)* `pnpm test` fail ở `testing-adapter.spec.ts` do mock SQL thiếu `batch_code` — xem §7 |
 | UI-01 | *(đã gỡ trong nhánh này)* `system-frontend/` (Vue 3 + Element Plus, 50 file tracked, 239M) **không ai serve** — script `build:frontend`/`build:all` và Dockerfile riêng không được compose dùng. Đã xóa; giữ nguyên trang HTML nhúng `src/views/` đang chạy thật. EL-03 tự động biến mất cùng thư mục. |
 | CON-18 | `packages/frontend-sdk` (`@platform/frontend-sdk`) **orphaned sau UI-01**: consumer duy nhất trước đây là `system-frontend/package.json:14`, giờ grep 4 repo (loại chính gói) = 0 hit. Chưa xoá — chờ PM/user quyết (xoá hay giữ làm legacy); xem thêm CON-03. |
-| — | `app.controller.ts` và `frontend.controller.ts` trùng 7 route (`/login`, `/dashboard`, `/control-panel`, `/reset-session`, `/auth/clear-session`, `/manager`, `/ops`) — cả 2 cùng đăng ký. Chưa gộp (phương án 2, nhánh riêng). |
+| UI-01b | **Đã gộp**: `app.controller.ts` (dead code — không được đăng ký trong module nào) đã xoá; `src/frontend/frontend.controller.ts` là controller duy nhất, giữ nguyên kiểm tra JWT (`JwtService.isValidToken()`). Lớp re-export `src/frontend/pages/*.page.ts` cũng đã gộp — controller import thẳng từ `src/views/`. Guard: `test/frontend-controller.spec.ts` (9 route + hành vi session/redirect). |
 
 ---
 
