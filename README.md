@@ -5,7 +5,7 @@
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-blue.svg)](https://www.postgresql.org/)
 [![pnpm](https://img.shields.io/badge/pnpm-10.x-yellow.svg)](https://pnpm.io/)
 
-Lõi ứng dụng trung tâm (**Micro-kernel Core Backbone**) của hệ sinh thái **ITEST Universal IoT & Industrial Communication Platform**. Repo này chứa **backend NestJS** (`src/`) + **gói SDK FE** (`packages/frontend-sdk/`). Giao diện web độc lập nằm ở [`itest-frontend`](../itest-frontend/README.md); core chỉ phục vụ các trang HTML nhúng tối thiểu (`/login`, `/control-panel`…) từ `src/views/`.
+Lõi ứng dụng trung tâm (**Micro-kernel Core Backbone**) của hệ sinh thái **ITEST Universal IoT & Industrial Communication Platform**. Repo này chứa **backend NestJS** (`src/`) + **gói SDK FE** (`packages/frontend-sdk/` — **orphaned sau UI-01**, không còn consumer nào, xem CON-18). Giao diện web độc lập nằm ở [`itest-frontend`](../itest-frontend/README.md); core chỉ phục vụ các trang HTML nhúng tối thiểu (`/login`, `/control-panel`…) từ `src/views/`.
 
 Theo nguyên tắc **Micro-kernel Tối Giản** và **Backbone Stability Rule**, lõi **không** chứa logic của bất kỳ giao thức hay nghiệp vụ phần cứng nào. Toàn bộ Modbus RTU/TCP, MQTT, LoRaWAN… nằm ở [`itest-plugins`](../itest-plugins/README.md).
 
@@ -21,7 +21,7 @@ Theo nguyên tắc **Micro-kernel Tối Giản** và **Backbone Stability Rule**
         │  │  (src/)          │  │  Plugin lifecycle · Realtime WS
         │  └──────────────────┘  │
         │  ┌──────────────────┐  │
-        │  │  packages/        │  │  @platform/frontend-sdk
+        │  │  packages/        │  │  @platform/frontend-sdk (orphaned, CON-18)
         │  │  frontend-sdk    │  │
         │  └──────────────────┘  │
         └──────┬─────────┬───────┘
@@ -84,7 +84,7 @@ itest-system/
 │   ├── common/                  # Guards (jwt-auth, permissions) + decorators (@Roles, @Permissions)
 │   ├── frontend/                # Controller + pages render server-side (login/dashboard/control-panel)
 │   └── views/                   # Template engine + templates/control-panel
-├── packages/frontend-sdk/       # @platform/frontend-sdk — UI contract (legacy, CON-03)
+├── packages/frontend-sdk/       # @platform/frontend-sdk — orphaned sau UI-01, không còn consumer (CON-18)
 ├── public/                      # static assets (images, vendor)
 ├── test/                        # 30 file *.spec.ts (10 được nối vào script test)
 ├── .env.example  .env.docker
@@ -164,7 +164,7 @@ pnpm run test:entities   # 1 spec: entity-metadata-verification
 pnpm run build
 ```
 
-Output thực tế (Node v26.12.1, pnpm v10.34.10, PostgreSQL 17 chạy ở `localhost:5432`):
+Output thực tế (Node v26.12.1, pnpm v10.34.10; **test dùng mock DB — không cần PostgreSQL chạy**):
 
 ```
 $ pnpm run build
@@ -263,6 +263,7 @@ docker compose logs -f backend       # container: itest_core_backend
 | — | Script `check-db` trỏ `src/check-db.ts` — file này **không tồn tại** |
 | TST-05 | *(đã sửa ở branch `fix/testing-mock`)* `pnpm test` fail ở `testing-adapter.spec.ts` do mock SQL thiếu `batch_code` — xem §7 |
 | UI-01 | *(đã gỡ trong nhánh này)* `system-frontend/` (Vue 3 + Element Plus, 50 file tracked, 239M) **không ai serve** — script `build:frontend`/`build:all` và Dockerfile riêng không được compose dùng. Đã xóa; giữ nguyên trang HTML nhúng `src/views/` đang chạy thật. EL-03 tự động biến mất cùng thư mục. |
+| CON-18 | `packages/frontend-sdk` (`@platform/frontend-sdk`) **orphaned sau UI-01**: consumer duy nhất trước đây là `system-frontend/package.json:14`, giờ grep 4 repo (loại chính gói) = 0 hit. Chưa xoá — chờ PM/user quyết (xoá hay giữ làm legacy); xem thêm CON-03. |
 | — | `app.controller.ts` và `frontend.controller.ts` trùng 7 route (`/login`, `/dashboard`, `/control-panel`, `/reset-session`, `/auth/clear-session`, `/manager`, `/ops`) — cả 2 cùng đăng ký. Chưa gộp (phương án 2, nhánh riêng). |
 
 ---
