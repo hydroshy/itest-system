@@ -7022,6 +7022,16 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       const started = session.started_at ? new Date(session.started_at).getTime() : Date.now();
       const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
       if (sessionId) await manager.query(`UPDATE system_schema.device_test_batch_sessions SET status = 'COMPLETED', verdict = $2, finished_at = $3, result = $4::jsonb WHERE id = $1`, [sessionId, finalVerdict, finished, JSON.stringify({ items, simulationVars: Object.fromEntries(items.map(item => [item.dev_eui, item.simulation_vars || {}])) })]);
+      // Kết quả đã được lưu vào session.result và traceability_device; chỉ remove các
+      // bản ghi thiết bị đang-active của đúng session/batch này khỏi registry
+      // (device_test_batch_items) để device không còn bị coi là đang test. Giữ nguyên
+      // lịch sử đăng ký (device_test_registrations) và item của session/user khác.
+      if (sessionId) {
+        await this.queryBatchTransaction(manager,
+          `DELETE FROM system_schema.device_test_batch_items WHERE batch_id = $1 AND session_id = $2`,
+          [id, sessionId],
+        ).catch(() => undefined);
+      }
       await this.finalizeBatchIfIdle(manager, id, finished);
 
       return {

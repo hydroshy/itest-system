@@ -982,6 +982,104 @@ async function runTests() {
   }
   console.log('✓ Test batch and item cleanup verified.');
 
+  // Regression: completing a device test batch must remove the completed session's
+  // active device entries from device_test_batch_items (the "đang test" registry used
+  // by GET devices isRunningBatch and the startTestBatch busy guard), while preserving
+  // registration history, traceability results and other sessions' items.
+  console.log('13. Testing device test batch completion clears active device registry...');
+  const cleanupBatchId = 'batch-cleanup-001';
+  const cleanupSessionId = 'sess-cleanup-001';
+  const cleanupRegistration = {
+    id: 'reg-cleanup-001',
+    serial_number: 'SN-CLEANUP-DUT',
+    dev_eui: 'AABBCCDDEEFF0022',
+    created_by: 'test-user',
+    item_code: 'LR-SENSOR-TEMP-V1',
+    so_id: 'so-uuid-001',
+    wa_id: 'wa-uuid-001',
+  };
+  const cleanupSessions: any[] = [{
+    id: cleanupSessionId,
+    batch_id: cleanupBatchId,
+    created_by: 'test-user',
+    status: 'RUNNING',
+    started_at: new Date(Date.now() - 1000),
+    verdict: 'PENDING',
+  }];
+  const cleanupItems: any[] = [
+    { id: 'item-cleanup-own', batch_id: cleanupBatchId, session_id: cleanupSessionId, serial_number: 'SN-CLEANUP-DUT', dev_eui: 'AABBCCDDEEFF0022', status: 'RUNNING' },
+    { id: 'item-cleanup-other', batch_id: cleanupBatchId, session_id: 'sess-other-user', serial_number: 'SN-OTHER-DUT', dev_eui: 'AABBCCDDEEFF0033', status: 'RUNNING' },
+  ];
+  const cleanupQueries: string[] = [];
+  const cleanupDs: any = {
+    transaction: async (work: (manager: any) => Promise<any>) => work(cleanupDs),
+    query: async (sql: string, params: any[] = []) => {
+      cleanupQueries.push(sql);
+      if (/^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT)/.test(sql)) return [];
+      if (sql.includes('SELECT * FROM system_schema.device_test_batches') || sql.includes('FROM system_schema.device_test_batches WHERE id = $1')) {
+        return [{ id: cleanupBatchId, batch_code: 'BATCH-CLEANUP-001', created_by: 'test-user', status: 'RUNNING', started_at: new Date(Date.now() - 1000), item_code: 'LR-SENSOR-TEMP-V1' }];
+      }
+      if (sql.includes('device_test_batch_sessions')) {
+        if (sql.includes('INSERT INTO')) return [];
+        if (sql.includes('UPDATE ')) {
+          cleanupSessions.filter(s => s.id === params[0]).forEach(s => { s.status = 'COMPLETED'; });
+          return [];
+        }
+        return cleanupSessions.map(s => ({ ...s }));
+      }
+      if (sql.includes('v_list_device_testing')) {
+        const busySerials = new Set(cleanupItems.filter(i => i.status === 'RUNNING').map(i => i.serial_number));
+        return [cleanupRegistration].filter(r => !busySerials.has(r.serial_number));
+      }
+      if (sql.includes('device_test_batch_items')) {
+        if (sql.includes('DELETE FROM')) {
+          const removed = cleanupItems.filter(i => i.batch_id === params[0] && i.session_id === params[1]);
+          removed.forEach(i => cleanupItems.splice(cleanupItems.indexOf(i), 1));
+          return [];
+        }
+        return cleanupItems.filter(i => i.batch_id === params[0] && (i.session_id === params[1] || (!i.session_id && params[2])));
+      }
+      if (sql.includes('device_test_registrations')) return [cleanupRegistration];
+      if (sql.includes('device_packets')) return [];
+      if (sql.includes('traceability_manager.traceability_device')) return [{ id: 'trace-cleanup-1' }];
+      return [];
+    },
+  };
+  const cleanupController = new TestingAdapterController({ getDataSourceForTable: () => cleanupDs } as any, {} as any);
+  const completionRes = await cleanupController.completeTestBatch(cleanupBatchId, { user: { username: 'test-user' } });
+  if (!completionRes.success || completionRes.data.status !== 'COMPLETED') {
+    throw new Error(`completeTestBatch failed: ${JSON.stringify(completionRes)}`);
+  }
+  if (cleanupItems.some(i => i.session_id === cleanupSessionId)) {
+    throw new Error('completeTestBatch must delete active device_test_batch_items of the completed session');
+  }
+  if (!cleanupItems.some(i => i.session_id === 'sess-other-user')) {
+    throw new Error('completeTestBatch must not delete other sessions device_test_batch_items');
+  }
+  if (!cleanupQueries.some(q => /DELETE\s+FROM\s+system_schema\.device_test_batch_items/i.test(q))) {
+    throw new Error('completeTestBatch must issue DELETE on device_test_batch_items');
+  }
+  if (cleanupQueries.some(q => /DELETE\s+FROM\s+system_schema\.device_test_registrations/i.test(q))) {
+    throw new Error('completeTestBatch must preserve device_test_registrations history');
+  }
+  if (!cleanupQueries.some(q => q.includes('traceability_manager.traceability_device'))) {
+    throw new Error('completeTestBatch must still sync traceability results');
+  }
+
+  // The UI list (GET test-batches/available-devices) excludes serials found in
+  // device_test_batch_items of RUNNING batches. After completion the DUT must reappear.
+  const availableRes = await cleanupController.getAvailableDevicesForBatch(
+    { itemCode: 'LR-SENSOR-TEMP-V1' },
+    { user: { username: 'test-user' } },
+  );
+  if (!availableRes.success || !availableRes.data.some((d: any) => d.serialNumber === 'SN-CLEANUP-DUT')) {
+    throw new Error('Completed DUT must reappear in available-devices after active item cleanup');
+  }
+  if (availableRes.data.some((d: any) => d.serialNumber === 'SN-OTHER-DUT')) {
+    throw new Error('Other session active device must remain excluded from available-devices');
+  }
+  console.log('✓ Completed DUT reappears in available-devices; traceability history preserved.');
+
   console.log('\n================================================================');
   console.log('ALL TESTING ADAPTER CONTROLLER VERIFICATION TESTS PASSED 100%!');
   console.log('================================================================\n');
