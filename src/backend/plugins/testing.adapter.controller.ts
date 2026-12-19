@@ -6772,6 +6772,39 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     ).catch(() => undefined);
   }
 
+  private async cleanupCompletedDeviceRegistrations(
+    manager: any,
+    batchId: string,
+    batch: any,
+    items: any[],
+    username: string,
+  ) {
+    const registrationIds = (items || [])
+      .map((i: any) => i.device_test_registration_id || i.registration_id)
+      .filter(Boolean);
+    if (!registrationIds.length) return;
+
+    let soNumber = batch?.so_number || batch?.metadata?.soNumber || null;
+    if (!soNumber) {
+      try {
+        const rows = await this.queryBatchTransaction(manager,
+          `SELECT so_number FROM system_schema.so_test_batches WHERE batch_id = $1 LIMIT 1`,
+          [batchId],
+        ).catch(() => []);
+        soNumber = rows?.[0]?.so_number || null;
+      } catch {}
+    }
+
+    // Chỉ xoá đúng registration của DUT đã test, thuộc user đang chạy session và
+    // cùng SO. Traceability_device (kết quả đo) không bị đụng vào.
+    await this.queryBatchTransaction(manager, `
+      DELETE FROM system_schema.device_test_registrations
+      WHERE id = ANY($1)
+        AND LOWER(created_by) = LOWER($2)
+        AND ($3::text IS NULL OR UPPER(COALESCE(so_number, '')) = UPPER($3))
+    `, [registrationIds, username, soNumber]).catch(() => undefined);
+  }
+
   @Get(['api/plugins/testing/test-batches/running', 'api/v1/plugins/testing/test-batches/running'])
   @UseGuards(JwtAuthGuard)
   async getRunningTestBatch(@Req() request: any) {
@@ -6823,7 +6856,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       if (!rows.length) throw new NotFoundException('Không tìm thấy Test Batch');
       const batch = rows[0];
       this.assertTestBatchOwner(batch, request);
-      const { session } = await this.resolveUserSession(manager, id, request);
+      const { session, username } = await this.resolveUserSession(manager, id, request);
       if (!session) throw new NotFoundException('Không tìm thấy session kiểm thử của user này');
       const sessionId = session.id;
 
@@ -7032,6 +7065,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           [id, sessionId],
         ).catch(() => undefined);
       }
+      await this.cleanupCompletedDeviceRegistrations(manager, id, batch, items, username);
       await this.finalizeBatchIfIdle(manager, id, finished);
 
       return {
@@ -7785,7 +7819,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       }
       const batch = batches[0];
       this.assertTestBatchOwner(batch, request);
-      const { session } = await this.resolveUserSession(ds, id, request);
+      const { session, username } = await this.resolveUserSession(ds, id, request);
       if (!session) throw new NotFoundException('Không tìm thấy session kiểm thử của user này');
       const sessionId = session.id;
       const statusBase = session.started_at || batch.started_at;
@@ -8277,6 +8311,8 @@ export class TestingAdapterController implements OnApplicationBootstrap {
 
           const finalVerdict = 'DONE';
           if (sessionId) await this.queryBatchTransaction(ds, `UPDATE system_schema.device_test_batch_sessions SET status = 'COMPLETED', verdict = $2, finished_at = $3, result = $4::jsonb WHERE id = $1`, [sessionId, finalVerdict, finished, JSON.stringify({ items, simulationVars: Object.fromEntries(items.map(item => [item.dev_eui, item.simulation_vars || {}])) })]);
+          await this.cleanupCompletedDeviceRegistrations(ds, id, batch, items, username);
+          await this.queryBatchTransaction(ds, `DELETE FROM system_schema.device_test_batch_items WHERE batch_id = $1 AND session_id = $2`, [id, sessionId]).catch(() => undefined);
           await this.finalizeBatchIfIdle(ds, id, finished);
           session.status = 'COMPLETED';
           session.verdict = finalVerdict;

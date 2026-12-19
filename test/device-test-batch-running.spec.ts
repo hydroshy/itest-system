@@ -267,6 +267,7 @@ async function run() {
 
   // --- TEST: Batch Completion Auto-Delete & Traceability Push ---
   const completionQueries: string[] = [];
+  const completionDeletes: any[][] = [];
   const testBatchFinishedAt = new Date(Date.now() - 60000); // 60s ago
   const completionDs = {
     transaction: async (work: any) => work(completionDs),
@@ -294,6 +295,7 @@ if (sql.includes("status 'RUNNING' LIMIT 1")) return [];
         return [{
           id: 'item-finish-1',
           batch_id: 'batch-finish',
+          device_test_registration_id: 'reg-finish-1',
           serial_number: 'SN-FINISH-DUT',
           dev_eui: 'AABBCCDDEEFF0011',
           packets_received: 5,
@@ -318,12 +320,18 @@ if (sql.includes("status 'RUNNING' LIMIT 1")) return [];
           created_by: 'alice',
         }];
       }
+      if (sql.includes('so_test_batches')) return [{ so_number: 'SO/2026/001' }];
       if (sql.includes('SELECT id FROM traceability_manager.traceability_so')) {
         return [{ id: 'so-uuid-001' }];
       }
       if (sql.includes('INSERT INTO traceability_manager.traceability_device')) return [{ id: 'trace-dev-1' }];
       if (sql.includes('UPDATE traceability_manager.traceability_device')) return [{ id: 'trace-dev-1' }];
-      if (sql.includes('DELETE FROM system_schema.device_test_registrations')) return [];
+      if (/DELETE\s+FROM\s+system_schema\.device_test_registrations/i.test(sql)) {
+        completionQueries.push(sql);
+        completionDeletes.push(params);
+        return [];
+      }
+      if (sql.includes('DELETE FROM system_schema.device_test_batch_items')) return [];
       if (sql.includes('UPDATE system_schema.device_test_batch_items')) return [];
       if (sql.includes('UPDATE system_schema.device_test_batches')) {
         writes.push(sql);
@@ -355,11 +363,17 @@ if (sql.includes("status 'RUNNING' LIMIT 1")) return [];
   );
   assert(hasTraceabilityInsert, 'Must push completed test results to traceability_manager.traceability_device');
 
-  // Completed DUTs remain registered; batch completion preserves source records and references.
-  assert(
-    !completionQueries.some(q => /DELETE\s+FROM\s+system_schema\.device_test_registrations/i.test(q)),
-    'Must preserve device_test_registrations when a batch completes'
-  );
+  // Completed DUTs are removed from the source list (v_list_device_testing /
+  // device_test_registrations) with a scoped delete: only this batch's registration,
+  // owned by the session user and within its SO. Traceability history is preserved.
+  const scopedDelete = completionQueries.find(q => /DELETE\s+FROM\s+system_schema\.device_test_registrations/i.test(q));
+  assert.ok(scopedDelete, 'Must delete completed DUT from device_test_registrations source list');
+  assert.ok(scopedDelete.includes('LOWER(created_by) = LOWER('), 'Delete must be owner-scoped');
+  assert.ok(scopedDelete.includes('so_number'), 'Delete must be SO-scoped');
+  const deleteParams = completionDeletes[0] || [];
+  assert.deepStrictEqual(deleteParams[0], ['reg-finish-1'], 'Only this batch item registration may be deleted');
+  assert.strictEqual(String(deleteParams[1]).toLowerCase(), 'alice', 'Delete must target the session owner');
+  assert.strictEqual(String(deleteParams[2]), 'SO/2026/001', 'Delete must stay within the batch SO');
 
   // --- TEST: Mixed batch (1 PASS + 1 FAIL) => batch DONE/COMPLETED, item verdicts per device ---
   const mixedItems: any[] = [
