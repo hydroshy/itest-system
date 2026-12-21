@@ -7,6 +7,7 @@ export interface MenuItemDto {
   category: 'system' | 'plugin';
   pluginId?: string;
   tab?: string;
+  permissionKey?: string;
   order: number;
 }
 

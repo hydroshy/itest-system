@@ -33,6 +33,44 @@ async function runTests() {
   assert.ok(items.length >= 9, 'Should have at least 9 registered menu cards');
 
   const itemIds = items.map((i) => i.id);
+
+  // [TEST 1b] Role-split testing launcher cards (Operation / Dev)
+  console.log('[TEST 1b] Verifying split LoRaWAN Testing launcher cards...');
+  const operation = items.find((item) => item.id === 'testing:operation');
+  assert.ok(operation, 'Should contain testing:operation');
+  assert.strictEqual(operation?.title, 'LoRaWAN Testing — Operation');
+  assert.strictEqual(operation?.route, '/plugins/testing?tab=test-batch');
+  assert.strictEqual(operation?.permissionKey, 'menu:testing-operation:view');
+  const dev = items.find((item) => item.id === 'testing:dev');
+  assert.ok(dev, 'Should contain testing:dev');
+  assert.strictEqual(dev?.title, 'LoRaWAN Testing — Dev');
+  assert.strictEqual(dev?.route, '/plugins/testing?tab=list-preconfig');
+  assert.strictEqual(dev?.permissionKey, 'menu:testing-dev:view');
+  assert.ok(items.some((item) => item.id === 'device-payload:main'), 'Device Payload must stay independent');
+
+  const legacyTestingIds = [
+    'testing:device-payload', 'testing:create-device-testing', 'testing:list-device-testing',
+    'testing:create-preconfig', 'testing:list-preconfig', 'testing:list-test-batch',
+    'testing:list-flow-simulation', 'testing:list-device-simulation', 'testing:so-test-batch',
+    'testing:create-test-batch', 'testing:device-simulation', 'testing:gateway-sessions',
+    'testing:simulation-devices', 'testing:device-auto-check', 'testing:packets',
+  ];
+  for (const legacyId of legacyTestingIds) {
+    assert.ok(!itemIds.includes(legacyId), `Legacy testing card ${legacyId} must be hidden from launcher`);
+  }
+
+  await menuService.assignRoleMenu('TEST_OPERATION', ['testing:operation']);
+  await menuService.assignRoleMenu('TEST_DEV', ['testing:dev']);
+  assert.deepStrictEqual((await menuService.getCardsForRoles(['TEST_OPERATION'])).map((i) => i.id), ['testing:operation']);
+  assert.deepStrictEqual((await menuService.getCardsForRoles(['TEST_DEV'])).map((i) => i.id), ['testing:dev']);
+  assert.deepStrictEqual(
+    (await menuService.getCardsForRoles(['TEST_OPERATION', 'TEST_DEV'])).map((i) => i.id).sort(),
+    ['testing:dev', 'testing:operation']
+  );
+  const adminCards = await menuService.getCardsForRoles(['SUPER_ADMIN']);
+  assert.ok(adminCards.some((i) => i.id === 'testing:operation') && adminCards.some((i) => i.id === 'testing:dev'));
+  assert.ok(!adminCards.some((i) => legacyTestingIds.includes(i.id)), 'Admin launcher must not show legacy testing cards');
+
   assert.ok(itemIds.includes('dashboard'), 'Should contain dashboard');
   assert.ok(itemIds.includes('final-config:tool'), 'Should contain final-config:tool');
   assert.ok(itemIds.includes('final-config:manager'), 'Should contain final-config:manager');
@@ -42,12 +80,6 @@ async function runTests() {
   assert.ok(itemIds.includes('device-traceability:final-config'), 'Should contain device-traceability:final-config');
   assert.ok(itemIds.includes('memmap-payload:manager') || itemIds.includes('memmap-payload:main'), 'Should contain memmap-payload:manager or memmap-payload:main');
   assert.ok(itemIds.includes('lorawan-chirpstack:integration'), 'Should contain lorawan-chirpstack:integration');
-  for (const tab of ['gateway-sessions', 'simulation-devices', 'device-simulation', 'device-auto-check', 'packets', 'list-flow-simulation', 'list-device-simulation']) {
-    const card = items.find((item) => item.id === `testing:${tab}`);
-    assert.ok(card, `Should contain testing:${tab}`);
-    assert.strictEqual(card?.route, `/plugins/testing?tab=${tab}`);
-    assert.strictEqual(card?.tab, tab);
-  }
   for (const tab of ['tenants', 'gateways', 'devices', 'telemetry']) {
     const card = items.find((item) => item.id === `lorawan-chirpstack:${tab}`);
     assert.strictEqual(card?.route, `/plugins/lorawan-chirpstack?tab=${tab}`);
@@ -63,6 +95,8 @@ async function runTests() {
     query: async () => [SYSTEM_MENU_ITEMS.find((item) => item.id === 'lorawan-chirpstack:integration')],
   }) } as any);
   const persistedItems = await persistedService.getAllMenuItems();
+  assert.strictEqual(persistedItems.find((item) => item.id === 'testing:operation')?.permissionKey, 'menu:testing-operation:view');
+  assert.strictEqual(persistedItems.find((item) => item.id === 'testing:dev')?.permissionKey, 'menu:testing-dev:view');
   assert.strictEqual(persistedItems.filter((item) => item.pluginId === 'lorawan-chirpstack').length, 5);
   assert.strictEqual(new Set(persistedItems.map((item) => item.id)).size, persistedItems.length);
   console.log('✓ Granular cards, legacy LoRaWAN permission and persisted catalog verified.\n');

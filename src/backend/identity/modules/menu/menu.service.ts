@@ -2,6 +2,27 @@ import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { DynamicDatabaseService } from '../../../database/dynamic-database.service';
 import { MenuItemDto } from './dto/menu.dto';
 
+export const LEGACY_TESTING_MENU_IDS = new Set([
+  'testing:device-payload',
+  'testing:create-device-testing',
+  'testing:list-device-testing',
+  'testing:create-preconfig',
+  'testing:list-preconfig',
+  'testing:list-test-batch',
+  'testing:list-flow-simulation',
+  'testing:list-device-simulation',
+  'testing:so-test-batch',
+  'testing:create-test-batch',
+  'testing:device-simulation',
+  'testing:gateway-sessions',
+  'testing:simulation-devices',
+  'testing:device-auto-check',
+  'testing:packets',
+  'testing:test-batch',
+  'testing:gateway',
+  'so-test-batch:main',
+]);
+
 export const SYSTEM_MENU_ITEMS: MenuItemDto[] = [
   {
     id: 'dashboard',
@@ -209,125 +230,28 @@ export const SYSTEM_MENU_ITEMS: MenuItemDto[] = [
     order: 18,
   },
   {
-    id: 'testing:device-payload',
-    title: 'Device Payload (Legacy)',
-    description: 'Giám sát trực tiếp dữ liệu thô và payload đã giải mã từ trạm testing',
-    icon: 'Monitor',
-    route: '/plugins/testing?tab=device-payload',
+    id: 'testing:operation',
+    title: 'LoRaWAN Testing — Operation',
+    description: 'Chạy test sản phẩm và vận hành lô đo kiểm: Device Test Batch, test batch, SO test batch và packets',
+    icon: 'Operation',
+    route: '/plugins/testing?tab=test-batch',
     pluginId: 'testing',
-    tab: 'device-payload',
+    tab: 'test-batch',
     category: 'plugin',
-    order: 14,
+    permissionKey: 'menu:testing-operation:view',
+    order: 19,
   },
   {
-    id: 'testing:create-device-testing',
-    title: 'Create Device Testing',
-    description: 'Quy trình khởi tạo thông tin thiết bị, gán cấu hình và sẵn sàng cho bài test',
-    icon: 'CirclePlus',
-    route: '/plugins/testing?tab=create-device-testing',
-    pluginId: 'testing',
-    tab: 'create-device-testing',
-    category: 'plugin',
-    order: 15,
-  },
-  {
-    id: 'testing:list-device-testing',
-    title: 'List Device Testing',
-    description: 'Tra cứu, lọc và theo dõi trạng thái các thiết bị trong đợt kiểm tra',
-    icon: 'List',
-    route: '/plugins/testing?tab=list-device-testing',
-    pluginId: 'testing',
-    tab: 'list-device-testing',
-    category: 'plugin',
-    order: 16,
-  },
-  {
-    id: 'testing:create-preconfig',
-    title: 'Create Preconfig',
-    description: 'Tạo cấu hình trước (Preconfig) cho thiết bị từ MEMMAP theo SO, WA, Item Code',
-    icon: 'DocumentAdd',
-    route: '/plugins/testing?tab=create-preconfig',
-    pluginId: 'testing',
-    tab: 'create-preconfig',
-    category: 'plugin',
-    order: 17,
-  },
-  {
-    id: 'testing:list-preconfig',
-    title: 'List Preconfig',
-    description: 'Danh sách hồ sơ Preconfig đã tạo, trạng thái hoàn thành và cấu hình thiết bị',
-    icon: 'FolderOpened',
+    id: 'testing:dev',
+    title: 'LoRaWAN Testing — Dev',
+    description: 'Cấu hình và mô phỏng: Preconfig, Flow Simulation, Device Simulation và Auto Check',
+    icon: 'Tools',
     route: '/plugins/testing?tab=list-preconfig',
     pluginId: 'testing',
     tab: 'list-preconfig',
     category: 'plugin',
-    order: 18,
-  },
-  {
-    id: 'testing:list-test-batch',
-    title: 'List Test Batch',
-    description: 'Quản lý danh sách các lô kiểm thử (Batch) sản phẩm công nghiệp',
-    icon: 'Collection',
-    route: '/plugins/testing?tab=list-test-batch',
-    pluginId: 'testing',
-    tab: 'list-test-batch',
-    category: 'plugin',
-    order: 19,
-  },
-  {
-    id: 'testing:list-flow-simulation',
-    title: 'List Flow Simulation',
-    description: 'Danh mục luồng mô phỏng chu trình truyền thông và cảm biến',
-    icon: 'Operation',
-    route: '/plugins/testing?tab=list-flow-simulation',
-    pluginId: 'testing',
-    tab: 'list-flow-simulation',
-    category: 'plugin',
+    permissionKey: 'menu:testing-dev:view',
     order: 20,
-  },
-  {
-    id: 'testing:list-device-simulation',
-    title: 'List Device Simulation',
-    description: 'Xem các thiết bị ảo phục vụ kiểm thử và mô phỏng tải gói tin',
-    icon: 'Cpu',
-    route: '/plugins/testing?tab=list-device-simulation',
-    pluginId: 'testing',
-    tab: 'list-device-simulation',
-    category: 'plugin',
-    order: 21,
-  },
-  {
-    id: 'testing:so-test-batch',
-    title: 'So Test Batch',
-    description: 'Liên kết đợt kiểm thử lô sản phẩm trực tiếp với Sales Order (SO)',
-    icon: 'Tickets',
-    route: '/plugins/testing?tab=so-test-batch',
-    pluginId: 'testing',
-    tab: 'so-test-batch',
-    category: 'plugin',
-    order: 22,
-  },
-  {
-    id: 'testing:create-test-batch',
-    title: 'Create Test Batch',
-    description: 'Tạo đợt kiểm tra mới, thiết lập số lượng mẫu và tiêu chí đánh giá',
-    icon: 'FolderAdd',
-    route: '/plugins/testing?tab=create-test-batch',
-    pluginId: 'testing',
-    tab: 'create-test-batch',
-    category: 'plugin',
-    order: 23,
-  },
-  {
-    id: 'testing:device-simulation',
-    title: 'Create Simulation Flow',
-    description: 'Tạo kịch bản mô phỏng kiểm thử kết hợp Auto Check: Downlink, Delay, Cửa sổ đo',
-    icon: 'Cpu',
-    route: '/plugins/testing?tab=device-simulation',
-    pluginId: 'testing',
-    tab: 'device-simulation',
-    category: 'plugin',
-    order: 24,
   },
 ];
 
@@ -348,18 +272,9 @@ export class MenuService implements OnModuleInit {
       'final-config:tool',
       'device-traceability:so',
       'device-traceability:devices',
-      'testing:gateway-sessions',
-      'testing:simulation-devices',
-      'testing:device-simulation',
-      'testing:device-auto-check',
-      'testing:packets',
-      'testing:list-flow-simulation',
-      'testing:list-device-simulation',
-      'testing:so-test-batch',
-      'so-test-batch:main',
-      'testing:test-batch',
-      'testing:create-test-batch',
-      'testing:list-test-batch',
+      'testing:operation',
+      'testing:dev',
+      'device-payload:main',
     ],
   };
 
@@ -457,7 +372,8 @@ export class MenuService implements OnModuleInit {
         );
         if (Array.isArray(rows) && rows.length > 0) {
           const normalizedRows: MenuItemDto[] = rows
-            .filter((r: any) => r.id !== 'memmap-payload:upload' && r.id !== 'memmap-manager:upload' && r.id !== 'testing:create-device-testing')
+            .filter((r: any) => !LEGACY_TESTING_MENU_IDS.has(r.id)
+              && r.id !== 'memmap-payload:upload' && r.id !== 'memmap-manager:upload' && r.id !== 'testing:create-device-testing')
             .map((r: any) => {
               if (
                 r.id === 'memmap-payload:manager' ||
@@ -488,7 +404,10 @@ export class MenuService implements OnModuleInit {
             const key = (item.route || item.id || '').trim().toLowerCase();
             if (!seen.has(key)) {
               seen.add(key);
-              deduplicated.push(item);
+              deduplicated.push({
+                ...item,
+                permissionKey: item.permissionKey || SYSTEM_MENU_ITEMS.find((seed) => seed.id === item.id)?.permissionKey,
+              });
             }
           }
           return deduplicated;
