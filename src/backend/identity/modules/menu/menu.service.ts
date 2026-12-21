@@ -259,23 +259,20 @@ export const SYSTEM_MENU_ITEMS: MenuItemDto[] = [
 export class MenuService implements OnModuleInit {
   private readonly logger = new Logger(MenuService.name);
 
-  // In-memory fallback role assignments map
+  // In-memory fallback role assignments map. Mirrors migration 037 role grants:
+  // admin-like/OPERATOR/ENGINEERING see both split cards; QC sees Operation only.
+  private readonly splitTestingRoleIds = ['testing:operation', 'testing:dev'];
+  private readonly baselineRoleIds = ['dashboard', 'final-config:tool', 'decoder:scripts', 'device-traceability:so', 'device-traceability:devices', 'device-payload:main'];
   private roleAssignmentsCache: Record<string, string[]> = {
     ADMIN: SYSTEM_MENU_ITEMS.map((item) => item.id),
     SUPER_ADMIN: SYSTEM_MENU_ITEMS.map((item) => item.id),
     ADMINISTRATOR: SYSTEM_MENU_ITEMS.map((item) => item.id),
+    SUB_ADMIN: [...this.baselineRoleIds, ...this.splitTestingRoleIds],
+    ENGINEERING: [...this.baselineRoleIds, ...this.splitTestingRoleIds],
+    QC: ['dashboard', 'testing:operation'],
     USER: ['dashboard', 'final-config:tool'],
     END_USER: ['dashboard', 'final-config:tool'],
-    OPERATOR: [
-      'dashboard',
-      'decoder:scripts',
-      'final-config:tool',
-      'device-traceability:so',
-      'device-traceability:devices',
-      'testing:operation',
-      'testing:dev',
-      'device-payload:main',
-    ],
+    OPERATOR: [...this.baselineRoleIds, ...this.splitTestingRoleIds],
   };
 
   constructor(private readonly dbService: DynamicDatabaseService) {}

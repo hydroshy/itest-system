@@ -67,6 +67,21 @@ async function runTests() {
     (await menuService.getCardsForRoles(['TEST_OPERATION', 'TEST_DEV'])).map((i) => i.id).sort(),
     ['testing:dev', 'testing:operation']
   );
+  const matrix = await menuService.getRoleAssignments();
+  for (const role of ['SUPER_ADMIN', 'SUB_ADMIN', 'ENGINEERING', 'OPERATOR']) {
+    assert.ok(matrix[role]?.includes('testing:operation'), `${role} must include testing:operation`);
+    assert.ok(matrix[role]?.includes('testing:dev'), `${role} must include testing:dev`);
+  }
+  assert.ok(matrix['QC']?.includes('testing:operation'), 'QC must include testing:operation');
+  assert.ok(!matrix['QC']?.includes('testing:dev'), 'QC must NOT include testing:dev');
+  assert.deepStrictEqual(
+    (await menuService.getCardsForRoles(['QC'])).map((i) => i.id).sort(),
+    ['dashboard', 'testing:operation']
+  );
+  assert.deepStrictEqual(
+    (await menuService.getCardsForRoles(['ENGINEERING'])).map((i) => i.id).sort(),
+    ['dashboard', 'decoder:scripts', 'device-payload:main', 'device-traceability:devices', 'device-traceability:so', 'final-config:tool', 'testing:dev', 'testing:operation']
+  );
   const adminCards = await menuService.getCardsForRoles(['SUPER_ADMIN']);
   assert.ok(adminCards.some((i) => i.id === 'testing:operation') && adminCards.some((i) => i.id === 'testing:dev'));
   assert.ok(!adminCards.some((i) => legacyTestingIds.includes(i.id)), 'Admin launcher must not show legacy testing cards');
@@ -99,6 +114,29 @@ async function runTests() {
   assert.strictEqual(persistedItems.find((item) => item.id === 'testing:dev')?.permissionKey, 'menu:testing-dev:view');
   assert.strictEqual(persistedItems.filter((item) => item.pluginId === 'lorawan-chirpstack').length, 5);
   assert.strictEqual(new Set(persistedItems.map((item) => item.id)).size, persistedItems.length);
+
+  // DB rows with legacy testing cards must be hidden from launcher; seeds must not re-enable them.
+  const legacyDbService = new MenuService({ getDataSourceForTable: () => ({
+    isInitialized: true,
+    query: async () => [
+      { id: 'testing:list-test-batch', title: 'legacy', route: '/plugins/testing?tab=list-test-batch', pluginId: 'testing', order: 1 },
+      { id: 'device-payload:main', title: 'Device Payload', route: '/plugins/device-payload', pluginId: 'device-payload', order: 2 },
+    ],
+  }) } as any);
+  const legacyDbItems = await legacyDbService.getAllMenuItems();
+  assert.ok(!legacyDbItems.some((i) => i.id === 'testing:list-test-batch'), 'Legacy DB row must be hidden');
+  assert.ok(legacyDbItems.some((i) => i.id === 'testing:operation'), 'New seed card appears before migration 037');
+  assert.ok(legacyDbItems.some((i) => i.id === 'testing:dev'), 'New seed card appears before migration 037');
+
+  const syncLog: any[] = [];
+  const syncService = new MenuService({ getDataSourceForTable: () => ({
+    isInitialized: true,
+    query: async (q: string, params: any[]) => { syncLog.push({ q, params }); return []; },
+  }) } as any);
+  await syncService.syncMenuItemsToDatabase();
+  const syncedIds = syncLog.filter((e) => e.q.includes('INSERT INTO system_schema.menu_items')).map((e) => e.params[0]);
+  assert.ok(syncedIds.includes('testing:operation') && syncedIds.includes('testing:dev'), 'Auto-sync must upsert both new cards');
+  assert.ok(!syncedIds.some((id) => legacyTestingIds.includes(id)), 'Auto-sync must not re-enable legacy cards');
   console.log('✓ Granular cards, legacy LoRaWAN permission and persisted catalog verified.\n');
 
   // [TEST 2] Role Assignment Matrix & Fallbacks
