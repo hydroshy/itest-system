@@ -30,7 +30,7 @@ services:
       - "mas.local:host-gateway"
       - "host.docker.internal:host-gateway"
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:3000/api/plugins || exit 1"]
+      test: ["CMD-SHELL", "curl -f http://localhost:3000/api/v1/plugins || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 3

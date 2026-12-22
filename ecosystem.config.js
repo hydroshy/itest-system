@@ -11,7 +11,7 @@ module.exports = {
       env: {
         NODE_ENV: 'production',
         PORT: 3000,
-        JWT_SECRET: 'Production_Super_Secret_Key_Change_Me_2025!',
+        JWT_SECRET: process.env.JWT_SECRET,
       },
     },
   ],
