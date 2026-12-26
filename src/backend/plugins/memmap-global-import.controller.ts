@@ -36,6 +36,15 @@ export class MemmapGlobalImportController {
     return this.globalImportService.getEligible(req?.user, this.options(undefined));
   }
 
+  @Get([
+    'api/plugins/memmap-manager/global/config',
+    'api/v1/plugins/memmap-manager/global/config',
+  ])
+  @RequirePermissions('memmap:profiles:manage')
+  getConfig() {
+    return this.globalImportService.getCommitCapability();
+  }
+
   @Post([
     'api/plugins/memmap-manager/global/import/preview',
     'api/v1/plugins/memmap-manager/global/import/preview',

@@ -376,6 +376,10 @@ async function runTests() {
 
   // 9b. Dedicated pool config: no fallback to main DB credentials, safe error when missing.
   const poolService = new GlobalMemmapImportService();
+  delete process.env.ITEST_GLOBAL_MEMMAP_IMPORT_ENABLED;
+  assert.strictEqual(poolService.getCommitCapability().commitEnabled, false);
+  process.env.ITEST_GLOBAL_MEMMAP_IMPORT_ENABLED = 'true';
+  assert.strictEqual(poolService.getCommitCapability().commitEnabled, true);
   delete process.env.ITEST_GLOBAL_MEMMAP_USER;
   delete process.env.ITEST_GLOBAL_MEMMAP_PASSWORD;
   process.env.DB_HOST = '127.0.0.1';

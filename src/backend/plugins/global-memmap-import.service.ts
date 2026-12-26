@@ -248,6 +248,17 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
     return this.importerPoolInit;
   }
 
+  /** Server-side commit capability only; no credentials or secrets returned. */
+  getCommitCapability(): { commitEnabled: boolean; targetDbConfigured: boolean; importerUserConfigured: boolean } {
+    return {
+      commitEnabled: process.env.ITEST_GLOBAL_MEMMAP_IMPORT_ENABLED === 'true',
+      targetDbConfigured: Boolean(text(process.env.ITEST_GLOBAL_MEMMAP_TARGET_DB)),
+      importerUserConfigured:
+        text(process.env.ITEST_GLOBAL_MEMMAP_USER) === 'memmap_importer'
+        && Boolean(process.env.ITEST_GLOBAL_MEMMAP_PASSWORD),
+    };
+  }
+
   async getEligible(user?: any, options: GlobalImportOptions = {}): Promise<GlobalSnapshot> {
     const source = await this.getImporterPool();
     const guard = await this.assertRuntimeGuard(source, options);
