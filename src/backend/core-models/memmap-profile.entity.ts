@@ -28,6 +28,39 @@ export class MemmapProfileEntity {
   @Column({ name: 'source_format', type: 'varchar', length: 20, default: 'json' })
   sourceFormat: string;
 
+  @Column({ name: 'source_type', type: 'varchar', length: 30, default: 'manual' })
+  sourceType: string;
+
+  @Column({ name: 'source_id', type: 'varchar', length: 100, nullable: true })
+  sourceId?: string | null;
+
+  @Column({ name: 'version_id', type: 'varchar', length: 100, nullable: true })
+  versionId?: string | null;
+
+  @Column({ name: 'source_sheet', type: 'varchar', length: 100, nullable: true })
+  sourceSheet?: string | null;
+
+  @Column({ name: 'source_fw_version', type: 'varchar', length: 100, nullable: true })
+  sourceFwVersion?: string | null;
+
+  @Column({ name: 'source_hw_version', type: 'varchar', length: 100, nullable: true })
+  sourceHwVersion?: string | null;
+
+  @Column({ name: 'source_profile_hash', type: 'varchar', length: 128, nullable: true })
+  sourceProfileHash?: string | null;
+
+  @Column({ name: 'source_connectivity', type: 'varchar', length: 30, nullable: true })
+  sourceConnectivity?: string | null;
+
+  @Column({ name: 'source_metadata', type: 'jsonb', nullable: true })
+  sourceMetadata?: Record<string, any> | null;
+
+  @Column({ name: 'item_code_aliases', type: 'jsonb', nullable: true })
+  itemCodeAliases?: string[] | null;
+
+  @Column({ name: 'global_profile_key', type: 'varchar', length: 255, nullable: true })
+  globalProfileKey?: string | null;
+
   @Column({ name: 'item_code', type: 'varchar', length: 100, nullable: true })
   itemCode?: string | null;
 
