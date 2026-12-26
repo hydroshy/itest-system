@@ -1,4 +1,4 @@
-import { Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { MemmapProfileEntity } from '../core-models/memmap-profile.entity';
 import { MemmapRegisterEntity } from '../core-models/memmap-register.entity';
@@ -183,21 +183,93 @@ function crc32(input: string): string {
  *
  * The source is strictly SELECT-only. Runtime tables are never updated or deleted.
  */
-export class GlobalMemmapImportService {
+@Injectable()
+export class GlobalMemmapImportService implements OnModuleDestroy {
   private readonly logger = new Logger(GlobalMemmapImportService.name);
+  private importerPool?: DataSource;
+  private importerPoolInit?: Promise<DataSource>;
+  private importerConfigError?: string;
 
-  async getEligible(source: DataSource, user?: any, options: GlobalImportOptions = {}): Promise<GlobalSnapshot> {
+  async onModuleDestroy(): Promise<void> {
+    if (this.importerPool?.isInitialized) {
+      await this.importerPool.destroy().catch((err) => {
+        this.logger.warn(`Failed to close memmap_importer pool: ${err?.message}`);
+      });
+    }
+    this.importerPool = undefined;
+    this.importerPoolInit = undefined;
+  }
+
+  /** Dedicated pool for Global Memmap preview/import only; never uses main app credentials. */
+  async getImporterPool(): Promise<DataSource> {
+    if (this.importerPool?.isInitialized) return this.importerPool;
+
+    const user = text(process.env.ITEST_GLOBAL_MEMMAP_USER);
+    const password = process.env.ITEST_GLOBAL_MEMMAP_PASSWORD;
+    if (user !== 'memmap_importer' || !password) {
+      const message = 'Global Memmap pool not configured: set ITEST_GLOBAL_MEMMAP_USER=memmap_importer and ITEST_GLOBAL_MEMMAP_PASSWORD';
+      this.importerConfigError = message;
+      throw new Error(message);
+    }
+    const host = text(process.env.DB_HOST);
+    const port = Number.parseInt(text(process.env.DB_PORT) || '', 10);
+    const database = text(process.env.DB_NAME);
+    if (!host || !Number.isFinite(port) || !database) {
+      const message = 'Global Memmap pool not configured: DB_HOST, DB_PORT and DB_NAME must be set';
+      this.importerConfigError = message;
+      throw new Error(message);
+    }
+    const ssl = process.env.DB_SSL !== undefined ? process.env.DB_SSL === 'true' : false;
+
+    if (!this.importerPoolInit) {
+      this.importerPoolInit = (async () => {
+        const pool = new DataSource({
+          type: 'postgres',
+          host,
+          port,
+          username: user,
+          password,
+          database,
+          ssl,
+          synchronize: false,
+          entities: [],
+          extra: { max: 2 },
+        });
+        await pool.initialize();
+        this.importerPool = pool;
+        this.logger.log(`Global Memmap dedicated pool initialized for user ${user}`);
+        return pool;
+      })().catch((err) => {
+        this.importerPoolInit = undefined;
+        this.importerConfigError = `Global Memmap pool unavailable: ${err?.message || 'unknown error'}`;
+        throw new Error(this.importerConfigError);
+      });
+    }
+    return this.importerPoolInit;
+  }
+
+  async getEligible(user?: any, options: GlobalImportOptions = {}): Promise<GlobalSnapshot> {
+    const source = await this.getImporterPool();
     const guard = await this.assertRuntimeGuard(source, options);
     if (guard) return guard.snapshot;
     return this.readSnapshot(source);
   }
 
   async run(
-    source: DataSource,
     mode: GlobalImportMode,
     user?: any,
     options: GlobalImportOptions = {},
   ): Promise<GlobalImportResult> {
+    let source: DataSource;
+    try {
+      source = await this.getImporterPool();
+    } catch (err: any) {
+      const empty: GlobalSnapshot = {
+        candidateProfiles: 0, loraProfiles: 0, sigfoxProfiles: 0, bySheet: {},
+        registerRows: 0, itemCodeRows: 0, runtimeProfiles: 0, runtimeRegisters: 0,
+      };
+      return this.blockedResult(mode, empty, err?.message || 'Global Memmap pool not configured');
+    }
     const guard = await this.assertRuntimeGuard(source, options);
     if (guard) {
       return {
@@ -221,6 +293,8 @@ export class GlobalMemmapImportService {
       if (envGuard) return this.blockedResult(mode, snapshot, envGuard);
       const dbGuard = await this.assertDatabaseAndPrivileges(source, options);
       if (dbGuard) return this.blockedResult(mode, snapshot, dbGuard);
+      const userGuard = await this.assertImporterIdentity(source);
+      if (userGuard) return this.blockedResult(mode, snapshot, userGuard);
     }
 
     const profiles = await source.query<SourceProfileRow[]>(`
@@ -540,11 +614,21 @@ export class GlobalMemmapImportService {
     return null;
   }
 
+  /** Verify current_user is memmap_importer and has INSERT-only on memmap_manager tables. */
+  private async assertImporterIdentity(source: DataSource): Promise<string | null> {
+    const rows = await source.query<Array<{ current_user: string }>>('SELECT current_user');
+    if (rows?.[0]?.current_user !== 'memmap_importer') {
+      return 'Global Memmap import must run as current_user = memmap_importer';
+    }
+    return null;
+  }
+
   /** Verify current_database(), both schemas, and real INSERT privilege on target tables. */
   private async assertDatabaseAndPrivileges(source: DataSource, options: GlobalImportOptions): Promise<string | null> {
     const configured = text(process.env.ITEST_GLOBAL_MEMMAP_TARGET_DB)!;
     const rows = await source.query<Array<{
       current_database: string;
+      current_user: string;
       has_global: boolean;
       has_runtime: boolean;
       can_insert_profiles: boolean;
@@ -554,6 +638,7 @@ export class GlobalMemmapImportService {
     }>>(`
       SELECT
         current_database() AS current_database,
+        current_user AS current_user,
         EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'memmap_global') AS has_global,
         EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'memmap_manager') AS has_runtime,
         has_table_privilege(current_user, 'memmap_manager.memmap_profiles', 'INSERT') AS can_insert_profiles,
@@ -564,6 +649,9 @@ export class GlobalMemmapImportService {
     const info = rows?.[0];
     if (!info || info.current_database !== configured) {
       return `Target database mismatch: current_database() is not the configured server target`;
+    }
+    if (info.current_user !== 'memmap_importer') {
+      return 'Global Memmap import must run as current_user = memmap_importer';
     }
     if (options.configuredDatabaseName && options.configuredDatabaseName !== info.current_database) {
       return 'Configured database name does not match current_database()';

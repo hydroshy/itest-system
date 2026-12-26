@@ -109,6 +109,7 @@ function makeDataSource(fixtures: ReturnType<typeof makeFixtures>) {
 
   const dbInfo = {
     current_database: 'itest_platform',
+    current_user: 'memmap_importer',
     has_global: true,
     has_runtime: true,
     can_insert_profiles: true,
@@ -119,6 +120,7 @@ function makeDataSource(fixtures: ReturnType<typeof makeFixtures>) {
   const query = async (sql: string, params?: any[]) => {
     calls.push(sql);
     if (sql.includes('current_database() AS current_database')) return [dbInfo];
+    if (sql.trim() === 'SELECT current_user') return [{ current_user: dbInfo.current_user }];
     if (sql.includes('FROM memmap_global.firmware_profiles') && sql.includes('GROUP BY')) {
       return [
         { connectivity: 'LoRaWAN', sheet: 'WSLRW', profiles: 2, registers: 3, item_codes: 0 },
@@ -167,7 +169,8 @@ function makeDataSource(fixtures: ReturnType<typeof makeFixtures>) {
     },
   };
   const source: any = {
-    options: { username: 'itest_system_user' },
+    isInitialized: true,
+    options: { username: 'memmap_importer' },
     query,
     transaction: async (cb: any) => cb(manager),
   };
@@ -178,26 +181,32 @@ async function runTests() {
   const service = new GlobalMemmapImportService();
   const fixtures = makeFixtures();
   const { source, runtimeProfiles, runtimeRegisters, calls, dbInfo } = makeDataSource(fixtures);
+  // Inject mock pool so run()/getEligible() use it without touching a real DB.
+  (service as any).importerPool = source;
   const savedEnv = { ...process.env };
   const resetEnv = () => {
     delete process.env.ITEST_GLOBAL_MEMMAP_IMPORT_ENABLED;
     delete process.env.ITEST_GLOBAL_MEMMAP_TARGET_DB;
+    delete process.env.ITEST_GLOBAL_MEMMAP_USER;
+    delete process.env.ITEST_GLOBAL_MEMMAP_PASSWORD;
     Object.assign(process.env, savedEnv);
   };
   const enableCommit = () => {
     process.env.ITEST_GLOBAL_MEMMAP_IMPORT_ENABLED = 'true';
     process.env.ITEST_GLOBAL_MEMMAP_TARGET_DB = 'itest_platform';
+    process.env.ITEST_GLOBAL_MEMMAP_USER = 'memmap_importer';
+    process.env.ITEST_GLOBAL_MEMMAP_PASSWORD = 'test-only-no-secret';
   };
 
   // 1. Snapshot is dynamic, not hardcoded.
-  const snapshot = await service.getEligible(source);
+  const snapshot = await service.getEligible();
   assert.strictEqual(snapshot.candidateProfiles, 3);
   assert.strictEqual(snapshot.loraProfiles, 2);
   assert.strictEqual(snapshot.sigfoxProfiles, 1);
   assert.strictEqual(snapshot.runtimeProfiles, 1);
 
   // 2. Dry-run never writes.
-  const dry = await service.run(source, 'dry-run', { username: 'tester' }, { expectedCandidateProfiles: 3 });
+  const dry = await service.run('dry-run', { username: 'tester' }, { expectedCandidateProfiles: 3 });
   console.log('DRY PLANS:', dry.plans.map((p) => `${p.itemCode}:${p.status}:${p.reason || ''}`).join(' | '));
   assert.strictEqual(dry.success, true);
   assert.strictEqual(dry.blocked, false);
@@ -210,7 +219,7 @@ async function runTests() {
   assert.strictEqual(runtimeRegisters.length, 1);
 
   // 3. Default is preview-only; commit without server env is blocked.
-  const blockedDefault = await service.run(source, 'commit', undefined, { expectedCandidateProfiles: 3 });
+  const blockedDefault = await service.run('commit', undefined, { expectedCandidateProfiles: 3 });
   assert.strictEqual(blockedDefault.blocked, true);
   assert.ok(blockedDefault.message.includes('preview-only'));
   assert.strictEqual(blockedDefault.transactionCommitted, false);
@@ -218,7 +227,7 @@ async function runTests() {
 
   // 4. Commit with server env opt-in + target DB match + insert-only privileges.
   enableCommit();
-  const committed = await service.run(source, 'commit', { username: 'tester' }, { expectedCandidateProfiles: 3 });
+  const committed = await service.run('commit', { username: 'tester' }, { expectedCandidateProfiles: 3 });
   assert.strictEqual(committed.success, true);
   assert.strictEqual(committed.transactionCommitted, true);
   assert.strictEqual(committed.counts.inserted, 3);
@@ -253,7 +262,7 @@ async function runTests() {
 
   // 5. Second commit is idempotent (no duplicates).
   const before = calls.length;
-  const repeat = await service.run(source, 'commit', { username: 'tester' }, { expectedCandidateProfiles: 3 });
+  const repeat = await service.run('commit', { username: 'tester' }, { expectedCandidateProfiles: 3 });
   console.log('REPEAT PLANS:', repeat.plans.map((p) => `${p.itemCode}:${p.status}:${p.reason || ''}`).join(' | '));
   assert.strictEqual(repeat.success, true);
   assert.strictEqual(repeat.counts.inserted, 0);
@@ -280,7 +289,8 @@ async function runTests() {
     source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-DI', fw_version: '6', hw_version: '1.0', item_code: 'ATH-6',
   });
   const collisionDs = makeDataSource(collisionFixtures);
-  const conflict = await service.run(collisionDs.source, 'dry-run');
+  (service as any).importerPool = collisionDs.source;
+  const conflict = await service.run('dry-run');
   const conflictPlan = conflict.plans.find((p) => p.itemCode === 'WSLRW-ATH-06');
   assert.strictEqual(conflictPlan?.status, 'conflict');
   assert.ok(conflictPlan?.reason?.includes('maps to 2 candidate profiles'));
@@ -289,23 +299,24 @@ async function runTests() {
   // 7. Existing manual profile matching item_code + fw_version blocks overwrite.
   const manualFixtures = makeFixtures();
   const manualDs = makeDataSource(manualFixtures);
+  (service as any).importerPool = manualDs.source;
   manualDs.runtimeProfiles.push({
     id: 'manual-2', item_code: 'DI-3', fw_version: '3', short_fw: '3',
     sku: 'WSLRW-DI', source_type: 'manual', global_profile_key: null,
   });
-  const manualConflict = await service.run(manualDs.source, 'dry-run');
+  const manualConflict = await service.run('dry-run');
   const manualPlan = manualConflict.plans.find((p) => p.itemCode === 'WSLRW-DI');
   assert.strictEqual(manualPlan?.status, 'conflict');
   assert.ok(manualPlan?.reason?.includes('manual data protected'));
 
   // 7b. Conflict blocks commit without explicit skip+confirm.
-  const manualCommit = await service.run(manualDs.source, 'commit');
+  const manualCommit = await service.run('commit');
   assert.strictEqual(manualCommit.blocked, true);
   assert.strictEqual(manualCommit.transactionCommitted, false);
   assert.strictEqual(manualDs.runtimeProfiles.length, 2);
 
   // 7c. With skipConflicts + confirmSkipConflicts, only clean profiles are inserted.
-  const skipped = await service.run(manualDs.source, 'commit', { username: 'tester' }, {
+  const skipped = await service.run('commit', { username: 'tester' }, {
     skipConflicts: true,
     confirmSkipConflicts: true,
   });
@@ -319,32 +330,36 @@ async function runTests() {
 
   // 8. DB guards: current_database mismatch, missing schemas, missing INSERT, UPDATE/DELETE privilege.
   const mismatchDs = makeDataSource(makeFixtures());
+  (service as any).importerPool = mismatchDs.source;
   mismatchDs.dbInfo.current_database = 'other_db';
-  const mismatch = await service.run(mismatchDs.source, 'commit');
+  const mismatch = await service.run('commit');
   assert.strictEqual(mismatch.blocked, true);
   assert.ok(mismatch.message.includes('Target database mismatch'));
   assert.strictEqual(mismatchDs.runtimeProfiles.length, 1);
 
   const noInsertDs = makeDataSource(makeFixtures());
+  (service as any).importerPool = noInsertDs.source;
   noInsertDs.dbInfo.can_insert_profiles = false;
-  const noInsert = await service.run(noInsertDs.source, 'commit');
+  const noInsert = await service.run('commit');
   assert.strictEqual(noInsert.blocked, true);
   assert.ok(noInsert.message.includes('Missing INSERT privilege'));
 
   const hasUpdateDs = makeDataSource(makeFixtures());
+  (service as any).importerPool = hasUpdateDs.source;
   hasUpdateDs.dbInfo.can_update_profiles = true;
-  const hasUpdate = await service.run(hasUpdateDs.source, 'commit');
+  const hasUpdate = await service.run('commit');
   assert.strictEqual(hasUpdate.blocked, true);
   assert.ok(hasUpdate.message.includes('strictly insert-only role'));
 
   const noSchemaDs = makeDataSource(makeFixtures());
+  (service as any).importerPool = noSchemaDs.source;
   noSchemaDs.dbInfo.has_global = false;
-  const noSchema = await service.run(noSchemaDs.source, 'commit');
+  const noSchema = await service.run('commit');
   assert.strictEqual(noSchema.blocked, true);
   assert.ok(noSchema.message.includes('both exist'));
 
   // 8b. Client-supplied databaseName / requireDevDatabase cannot override server config.
-  const spoofed = await service.run(source, 'commit', undefined, {
+  const spoofed = await service.run('commit', undefined, {
     configuredDatabaseName: 'itest_dev',
     expectedCandidateProfiles: 3,
   } as any);
@@ -352,11 +367,37 @@ async function runTests() {
 
   // 9. Uninitialized runtime schema blocks.
   const emptyDs = makeDataSource(makeFixtures());
+  (service as any).importerPool = emptyDs.source;
   emptyDs.runtimeProfiles.length = 0;
   emptyDs.runtimeRegisters.length = 0;
-  const empty = await service.run(emptyDs.source, 'commit');
+  const empty = await service.run('commit');
   assert.strictEqual(empty.blocked, true);
   assert.ok(empty.message.includes('migration 007'));
+
+  // 9b. Dedicated pool config: no fallback to main DB credentials, safe error when missing.
+  const poolService = new GlobalMemmapImportService();
+  delete process.env.ITEST_GLOBAL_MEMMAP_USER;
+  delete process.env.ITEST_GLOBAL_MEMMAP_PASSWORD;
+  process.env.DB_HOST = '127.0.0.1';
+  process.env.DB_PORT = '5432';
+  process.env.DB_NAME = 'itest_platform';
+  process.env.DB_USERNAME = 'itest_system_user';
+  process.env.DB_PASSWORD = 'should-never-be-used';
+  await assert.rejects(() => poolService.getImporterPool(), /ITEST_GLOBAL_MEMMAP_USER=memmap_importer/);
+  process.env.ITEST_GLOBAL_MEMMAP_USER = 'itest_system_user';
+  process.env.ITEST_GLOBAL_MEMMAP_PASSWORD = 'should-never-be-used';
+  await assert.rejects(() => poolService.getImporterPool(), /ITEST_GLOBAL_MEMMAP_USER=memmap_importer/);
+  process.env.ITEST_GLOBAL_MEMMAP_USER = 'memmap_importer';
+  delete process.env.ITEST_GLOBAL_MEMMAP_PASSWORD;
+  await assert.rejects(() => poolService.getImporterPool(), /ITEST_GLOBAL_MEMMAP_PASSWORD/);
+
+  // 10. Wrong current_user blocks commit.
+  const wrongUserDs = makeDataSource(makeFixtures());
+  wrongUserDs.dbInfo.current_user = 'itest_system_user';
+  (service as any).importerPool = wrongUserDs.source;
+  const wrongUser = await service.run('commit');
+  assert.strictEqual(wrongUser.blocked, true);
+  assert.ok(wrongUser.message.includes('current_user = memmap_importer'));
 
   resetEnv();
   console.log('ALL GLOBAL MEMMAP IMPORT TESTS PASSED');

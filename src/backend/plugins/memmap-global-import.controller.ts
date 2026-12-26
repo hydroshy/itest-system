@@ -11,16 +11,12 @@ import {
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
-import { DynamicDatabaseService } from '../database/dynamic-database.service';
 import { GlobalMemmapImportService, GlobalImportOptions } from './global-memmap-import.service';
 
 @Controller()
 @UseGuards(JwtAuthGuard, PermissionsGuard)
 export class MemmapGlobalImportController {
-  constructor(
-    private readonly databaseService: DynamicDatabaseService,
-    private readonly globalImportService: GlobalMemmapImportService,
-  ) {}
+  constructor(private readonly globalImportService: GlobalMemmapImportService) {}
 
   /** Client may only supply snapshot expectation and explicit skip-confirmation. */
   private options(body?: any): GlobalImportOptions {
@@ -37,8 +33,7 @@ export class MemmapGlobalImportController {
   ])
   @RequirePermissions('memmap:profiles:manage')
   async getEligible(@Req() req: any) {
-    const source = this.databaseService.getDataSourceForTable('memmap_profiles');
-    return this.globalImportService.getEligible(source, req?.user, this.options(undefined));
+    return this.globalImportService.getEligible(req?.user, this.options(undefined));
   }
 
   @Post([
@@ -47,8 +42,7 @@ export class MemmapGlobalImportController {
   ])
   @RequirePermissions('memmap:profiles:manage')
   async preview(@Body() body?: any, @Req() req?: any) {
-    const source = this.databaseService.getDataSourceForTable('memmap_profiles');
-    return this.globalImportService.run(source, 'dry-run', req?.user, this.options(body));
+    return this.globalImportService.run('dry-run', req?.user, this.options(body));
   }
 
   @Post([
@@ -57,8 +51,7 @@ export class MemmapGlobalImportController {
   ])
   @RequirePermissions('memmap:profiles:manage')
   async import(@Body() body?: any, @Req() req?: any) {
-    const source = this.databaseService.getDataSourceForTable('memmap_profiles');
-    const result = await this.globalImportService.run(source, 'commit', req?.user, this.options(body));
+    const result = await this.globalImportService.run('commit', req?.user, this.options(body));
     if (result.blocked) {
       throw new ForbiddenException({
         success: false,
