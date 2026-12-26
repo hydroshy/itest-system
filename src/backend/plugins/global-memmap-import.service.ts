@@ -273,15 +273,13 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
     if (!this.importerPoolInit) {
       this.importerPoolInit = (async () => {
         const pool = new DataSource({
-          type: 'postgres',
+          ...(this.buildImporterDataSourceOptions() as any),
           host,
           port,
           username: user,
           password,
           database,
           ssl,
-          synchronize: false,
-          entities: [],
           extra: { max: 2 },
         });
         await pool.initialize();
@@ -305,6 +303,16 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
       importerUserConfigured:
         text(process.env.ITEST_GLOBAL_MEMMAP_USER) === 'memmap_importer'
         && Boolean(process.env.ITEST_GLOBAL_MEMMAP_PASSWORD),
+    };
+  }
+
+  /** Build the exact DataSource options used by the dedicated importer pool. */
+  buildImporterDataSourceOptions(): Record<string, unknown> {
+    return {
+      type: 'postgres',
+      entities: [MemmapProfileEntity, MemmapRegisterEntity],
+      synchronize: false,
+      migrationsRun: false,
     };
   }
 
@@ -665,7 +673,7 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
             fwVersion: plan.fwVersion,
             sku: plan.sku,
             longFw: plan.fwVersion,
-          dateCreate: plan.fwReleaseDate ? new Date(`${plan.fwReleaseDate}T00:00:00Z`) : null,
+            dateCreate: plan.fwReleaseDate ? new Date(`${plan.fwReleaseDate}T00:00:00Z`) : null,
             shortFw: plan.shortFw,
             decCheck: true,
             hexCheck: true,

@@ -193,6 +193,34 @@ function makeDataSource(fixtures: ReturnType<typeof makeFixtures>) {
 }
 
 async function runTests() {
+  // Offline real TypeORM metadata build (no DB connection): reproduces the
+  // "No metadata for MemmapProfileEntity was found" failure if entities are missing.
+  const { DataSource } = require('typeorm');
+  const { ConnectionMetadataBuilder } = require('typeorm/connection/ConnectionMetadataBuilder');
+  const { EntityMetadataValidator } = require('typeorm/metadata-builder/EntityMetadataValidator');
+  const { MemmapProfileEntity } = require('../src/backend/core-models/memmap-profile.entity');
+  const { MemmapRegisterEntity } = require('../src/backend/core-models/memmap-register.entity');
+  const opts = new GlobalMemmapImportService().buildImporterDataSourceOptions();
+  assert.deepStrictEqual(opts.entities, [MemmapProfileEntity, MemmapRegisterEntity]);
+  assert.strictEqual(opts.synchronize, false);
+  assert.strictEqual(opts.migrationsRun, false);
+  const dsMeta: any = new DataSource(opts as any);
+  const metadatas = await new ConnectionMetadataBuilder(dsMeta).buildEntityMetadatas(opts.entities);
+  new EntityMetadataValidator().validateMany(metadatas, dsMeta.driver);
+  Object.assign(dsMeta, {
+    entityMetadatas: metadatas,
+    entityMetadatasMap: new Map(metadatas.map((m: any) => [m.target, m])),
+  });
+  assert.strictEqual(dsMeta.getRepository(MemmapProfileEntity).metadata.name, 'MemmapProfileEntity');
+  assert.strictEqual(dsMeta.getRepository(MemmapRegisterEntity).metadata.name, 'MemmapRegisterEntity');
+  const profileColumns = dsMeta.getRepository(MemmapProfileEntity).metadata.columns.map((c: any) => c.databaseName);
+  for (const col of ['source_type', 'source_id', 'version_id', 'source_sheet', 'source_fw_version',
+    'source_hw_version', 'source_profile_hash', 'source_connectivity', 'source_metadata',
+    'item_code_aliases', 'global_profile_key', 'date_create', 'fw_version', 'short_fw', 'long_fw']) {
+    assert.ok(profileColumns.includes(col), `runtime schema column missing from entity metadata: ${col}`);
+  }
+  console.log('REAL TYPEORM METADATA OK: both entities + relation + runtime columns validated');
+
   const service = new GlobalMemmapImportService();
   const fixtures = makeFixtures();
   const { source, runtimeProfiles, runtimeRegisters, calls, dbInfo } = makeDataSource(fixtures);
