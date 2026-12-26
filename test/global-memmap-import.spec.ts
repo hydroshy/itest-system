@@ -10,18 +10,18 @@ function makeFixtures() {
     {
       source_id: 'lorawan', version_id: '10', sheet: 'ATH-6', sku: 'WSLRW-ATH-06',
       fw_version: '6', hw_version: '1.0', status: 'Final', validation_status: 'PASS',
-      register_count: 2, candidate: true, profile_hash: 'h1', metadata: { origin: 'global', fw_release_date: '2026-11-09', fw_release_date_sheet: '09/Nov/2026', fw_release_date_list: '09/Nov/2026', fw_release_date_status: 'PASS', fw_full_version: '6F1109' },
+      register_count: 2, candidate: true, profile_hash: 'h1', metadata: { origin: 'global', fw_release_date: '2026-11-09', fw_release_date_sheet: '2026-11-09', fw_release_date_list: '2026-11-09', fw_release_date_status: 'PASS', fw_full_version: '6F1109' },
     },
     {
       source_id: 'lorawan', version_id: '10', sheet: 'ATH-6', sku: 'WSLRW-DI',
       fw_version: '3', hw_version: '1.0', status: 'Final', validation_status: 'PASS',
-      register_count: 1, candidate: true, profile_hash: 'h2', metadata: { fw_release_date: '2026-11-09', fw_release_date_sheet: '09/Nov/2026', fw_release_date_status: 'PASS', fw_full_version: '3F1109' },
+      register_count: 1, candidate: true, profile_hash: 'h2', metadata: { fw_release_date: '2026-11-09', fw_release_date_sheet: '2026-11-09', fw_release_date_list: '2026-11-09', fw_release_date_status: 'PASS', fw_full_version: '3F1109' },
     },
     // Sigfox qualified
     {
       source_id: 'sigfox', version_id: '20', sheet: 'AL-1', sku: 'WSSFC-ATH',
       fw_version: '2', hw_version: '1.0', status: 'Final', validation_status: 'PASS',
-      register_count: 1, candidate: true, profile_hash: 'h3', metadata: { fw_release_date: '2026-11-09', fw_release_date_sheet: '09/Nov/2026', fw_release_date_status: 'PASS', fw_full_version: '2F1109' },
+      register_count: 1, candidate: true, profile_hash: 'h3', metadata: { fw_release_date: '2026-11-09', fw_release_date_sheet: '2026-11-09', fw_release_date_list: '2026-11-09', fw_release_date_status: 'PASS', fw_full_version: '2F1109' },
     },
     // Excluded: Draft, Checked, warning, candidate=false, zero registers
     {
@@ -297,7 +297,7 @@ async function runTests() {
   collisionFixtures.profiles.push({
     source_id: 'lorawan', version_id: '10', sheet: 'ATH-6', sku: 'WSLRW-DI',
     fw_version: '6', hw_version: '1.0', status: 'Final', validation_status: 'PASS',
-    register_count: 1, candidate: true, profile_hash: 'h10', metadata: { fw_release_date: '2026-11-09', fw_release_date_status: 'PASS' },
+    register_count: 1, candidate: true, profile_hash: 'h10', metadata: { fw_release_date: '2026-11-09', fw_release_date_sheet: '2026-11-09', fw_release_date_list: '2026-11-09', fw_release_date_status: 'PASS', fw_full_version: '6F1109' },
   });
   collisionFixtures.registers.push({
     source_id: 'lorawan', version_id: '10', sheet: 'ATH-6', sku: 'WSLRW-DI', fw_version: '6', hw_version: '1.0',
@@ -330,7 +330,7 @@ async function runTests() {
   manualFixtures.profiles.push({
     source_id: 'lorawan', version_id: '10', sheet: 'ATH-6', sku: 'WSLRW-ATH-07',
     fw_version: '7', hw_version: '1.0', status: 'Final', validation_status: 'PASS',
-    register_count: 1, candidate: true, profile_hash: 'h7m', metadata: { fw_release_date: '2026-11-09', fw_release_date_status: 'PASS', fw_full_version: '7F1109' },
+    register_count: 1, candidate: true, profile_hash: 'h7m', metadata: { fw_release_date: '2026-11-09', fw_release_date_sheet: '2026-11-09', fw_release_date_list: '2026-11-09', fw_release_date_status: 'PASS', fw_full_version: '7F1109' },
   });
   manualFixtures.registers.push({
     source_id: 'lorawan', version_id: '10', sheet: 'ATH-6', sku: 'WSLRW-ATH-07', fw_version: '7', hw_version: '1.0',
@@ -461,7 +461,7 @@ async function runTests() {
   crossSourceFixtures.profiles.push({
     source_id: 'sigfox', version_id: '20', sheet: 'ATH-6', sku: 'WSSFC-AL',
     fw_version: '4', hw_version: '1.0', status: 'Final', validation_status: 'PASS',
-    register_count: 1, candidate: true, profile_hash: 'h11', metadata: { fw_release_date: '2026-11-09', fw_release_date_status: 'PASS', fw_full_version: '4F1109' },
+    register_count: 1, candidate: true, profile_hash: 'h11', metadata: { fw_release_date: '2026-11-09', fw_release_date_sheet: '2026-11-09', fw_release_date_list: '2026-11-09', fw_release_date_status: 'PASS', fw_full_version: '4F1109' },
   });
   crossSourceFixtures.registers.push({
     source_id: 'sigfox', version_id: '20', sheet: 'ATH-6', sku: 'WSSFC-AL', fw_version: '4', hw_version: '1.0',
@@ -506,18 +506,18 @@ async function runTests() {
   const dateFixtures = makeFixtures();
   dateFixtures.profiles[0].fw_version = '2';
   dateFixtures.profiles[0].metadata = {
-    fw_release_date: '2026-11-09', fw_release_date_sheet: '09/Nov/2026',
-    fw_release_date_list: '09/Nov/2026', fw_release_date_status: 'PASS', fw_full_version: '2F1109',
+    fw_release_date: '2026-11-09', fw_release_date_sheet: '2026-11-09',
+    fw_release_date_list: '2026-11-09', fw_release_date_status: 'PASS', fw_full_version: '2F1109',
   };
   dateFixtures.profiles[1].fw_version = '002';
   dateFixtures.profiles[1].metadata = {
-    fw_release_date: '2026-01-05', fw_release_date_sheet: '05/Jan/2026',
-    fw_release_date_status: 'PASS', fw_full_version: '2F0105',
+    fw_release_date: '2026-01-05', fw_release_date_sheet: '2026-01-05',
+    fw_release_date_list: '2026-01-05', fw_release_date_status: 'PASS', fw_full_version: '002F0105',
   };
   dateFixtures.profiles[2].fw_version = '12';
   dateFixtures.profiles[2].metadata = {
-    fw_release_date: '2026-12-31', fw_release_date_sheet: '31/Dec/2026',
-    fw_release_date_status: 'PASS', fw_full_version: '12F1231',
+    fw_release_date: '2026-12-31', fw_release_date_sheet: '2026-12-31',
+    fw_release_date_list: '2026-12-31', fw_release_date_status: 'PASS', fw_full_version: '12F1231',
   };
   const dateDs = makeDataSource(dateFixtures);
   (service as any).importerPool = dateDs.source;
@@ -530,7 +530,7 @@ async function runTests() {
   assert.strictEqual(p2?.fwReleaseDateStatus, 'PASS');
   const pLeading = dateRes.plans.find((p) => p.itemCode === 'WSLRW-DI');
   assert.strictEqual(pLeading?.shortFw, '002');
-  assert.strictEqual(pLeading?.fwVersion, '2F0105');
+  assert.strictEqual(pLeading?.fwVersion, '002F0105');
   const pMulti = dateRes.plans.find((p) => p.itemCode === 'WSSFC-ATH');
   assert.strictEqual(pMulti?.shortFw, '12');
   assert.strictEqual(pMulti?.fwVersion, '12F1231');
@@ -547,8 +547,9 @@ async function runTests() {
     const f = makeFixtures();
     f.profiles[0].fw_version = '2';
     f.profiles[0].metadata = {
-      fw_release_date: bad.iso, fw_release_date_status: bad.status,
-      ...(bad.full ? { fw_full_version: bad.full } : {}),
+      fw_release_date: bad.iso, fw_release_date_sheet: bad.iso, fw_release_date_list: bad.iso,
+      fw_release_date_status: bad.status,
+      fw_full_version: bad.full || '2F1109',
     };
     const ds = makeDataSource(f);
     (service as any).importerPool = ds.source;
@@ -560,9 +561,38 @@ async function runTests() {
     assert.strictEqual(ds.runtimeProfiles.length, 1);
   }
 
+  // 14b. Missing any required metadata field fails closed; sheet/list mismatch fails.
+  for (const drop of ['fw_release_date', 'fw_release_date_sheet', 'fw_release_date_list', 'fw_full_version', 'fw_release_date_status']) {
+    const f = makeFixtures();
+    const meta: Record<string, unknown> = {
+      fw_release_date: '2026-11-09', fw_release_date_sheet: '2026-11-09',
+      fw_release_date_list: '2026-11-09', fw_release_date_status: 'PASS', fw_full_version: '6F1109',
+    };
+    delete meta[drop];
+    f.profiles[0].metadata = meta;
+    const ds = makeDataSource(f);
+    (service as any).importerPool = ds.source;
+    const res = await service.run('dry-run');
+    const plan = res.plans.find((p) => p.itemCode === 'WSLRW-ATH-06');
+    assert.strictEqual(plan?.status, 'error', `missing ${drop} must fail closed`);
+    assert.strictEqual(plan?.fwReleaseDateStatus, 'MISSING');
+  }
+  for (const field of ['fw_release_date_sheet', 'fw_release_date_list']) {
+    const f = makeFixtures();
+    f.profiles[0].metadata = {
+      fw_release_date: '2026-11-09', fw_release_date_sheet: '2026-11-09',
+      fw_release_date_list: '2026-11-09', fw_release_date_status: 'PASS', fw_full_version: '6F1109',
+      [field]: '2026-11-10',
+    };
+    const ds = makeDataSource(f);
+    (service as any).importerPool = ds.source;
+    const res = await service.run('dry-run');
+    assert.strictEqual(res.plans.find((p) => p.itemCode === 'WSLRW-ATH-06')?.fwReleaseDateStatus, 'MISMATCH');
+  }
+
   // 15. Release-date errors cannot be skipped in actual commit.
   const badCommitFixtures = makeFixtures();
-  badCommitFixtures.profiles[0].metadata = { fw_release_date: '2026-02-29', fw_release_date_status: 'PASS' };
+  badCommitFixtures.profiles[0].metadata = { fw_release_date: '2026-02-29', fw_release_date_sheet: '2026-02-29', fw_release_date_list: '2026-02-29', fw_release_date_status: 'PASS', fw_full_version: '6F0229' };
   const badCommitDs = makeDataSource(badCommitFixtures);
   (service as any).importerPool = badCommitDs.source;
   const badCommit = await service.run('commit', { username: 'tester' }, {

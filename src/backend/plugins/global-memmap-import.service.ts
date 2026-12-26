@@ -146,6 +146,14 @@ function upperKey(value: unknown): string {
 
 const MONTH_ABBR = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
 
+function normalizeLegacyDate(value: string): string | null {
+  const m = /^(\d{2})\/([A-Z]{3})\/(\d{4})$/.exec(value.toUpperCase());
+  if (!m) return null;
+  const month = MONTH_ABBR.indexOf(m[2]) + 1;
+  if (month < 1) return null;
+  return `${m[3]}-${String(month).padStart(2, '0')}-${m[1]}`;
+}
+
 /** Independent validation of ISO YYYY-MM-DD and short_fw against source metadata. */
 function validateReleaseDate(metadata: Record<string, unknown> | null, shortFw: string | null): {
   date: string | null;
@@ -153,9 +161,13 @@ function validateReleaseDate(metadata: Record<string, unknown> | null, shortFw: 
   fullFw: string | null;
 } {
   const iso = text(metadata?.fw_release_date);
-  const sourceStatus = text(metadata?.fw_release_date_status)?.toUpperCase() || null;
+  const sheetDate = text(metadata?.fw_release_date_sheet);
+  const listDate = text(metadata?.fw_release_date_list);
   const metaFullFw = text(metadata?.fw_full_version)?.toUpperCase() || null;
-  if (!iso || !sourceStatus) return { date: iso, status: 'MISSING', fullFw: metaFullFw };
+  const sourceStatus = text(metadata?.fw_release_date_status)?.toUpperCase() || null;
+  if (!iso || !sheetDate || !listDate || !metaFullFw || !sourceStatus) {
+    return { date: iso, status: 'MISSING', fullFw: metaFullFw };
+  }
   if (sourceStatus !== 'PASS') return { date: iso, status: sourceStatus, fullFw: metaFullFw };
 
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
@@ -170,19 +182,12 @@ function validateReleaseDate(metadata: Record<string, unknown> | null, shortFw: 
   }
   if (!shortFw || !/^\d+$/.test(shortFw)) return { date: iso, status: 'INVALID_SHORT_FW', fullFw: metaFullFw };
 
-  const short = String(Number(shortFw));
-  // fw_full_version = <short>F<MMDD> (e.g. short 2, 09/Nov/2026 -> 2F1109);
+  // fw_full_version = <short raw digits>F<MMDD> (e.g. short 2, 2026-11-09 -> 2F1109);
   // full 4-digit year is preserved separately in source_metadata / fw_release_date.
-  const expectedFull = `${short}F${String(month).padStart(2, '0')}${String(day).padStart(2, '0')}`;
-  const expectedSheet = `${String(day).padStart(2, '0')}/${MONTH_ABBR[month - 1]}/${year}`;
-  const sheetDate = text(metadata?.fw_release_date_sheet);
-  const listDate = text(metadata?.fw_release_date_list);
-
-  if (metaFullFw && metaFullFw !== expectedFull) return { date: iso, status: 'MISMATCH', fullFw: metaFullFw };
-  if (sheetDate && sheetDate.toUpperCase() !== expectedSheet) return { date: iso, status: 'MISMATCH', fullFw: metaFullFw };
-  if (listDate && listDate.toUpperCase() !== expectedSheet && listDate !== iso) {
-    return { date: iso, status: 'MISMATCH', fullFw: metaFullFw };
-  }
+  const expectedFull = `${shortFw}F${String(month).padStart(2, '0')}${String(day).padStart(2, '0')}`;
+  const isoFields = [sheetDate, listDate].map((v) => (v === iso ? iso : normalizeLegacyDate(v)));
+  if (isoFields.some((v) => v !== iso)) return { date: iso, status: 'MISMATCH', fullFw: metaFullFw };
+  if (metaFullFw !== expectedFull) return { date: iso, status: 'MISMATCH', fullFw: metaFullFw };
   return { date: iso, status: 'PASS', fullFw: expectedFull };
 }
 
