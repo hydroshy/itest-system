@@ -28,7 +28,7 @@ export interface GlobalImportCounts {
 
 export interface GlobalProfilePlan {
   key: string;
-  status: 'insert' | 'skip-duplicate' | 'conflict' | 'error';
+  status: 'insert' | 'skip-duplicate' | 'skipped-conflict' | 'conflict' | 'error';
   connectivity: GlobalConnectivity;
   itemCode: string;
   itemCodeAliases: string[];
@@ -58,17 +58,17 @@ export interface GlobalImportResult {
 
 export interface GlobalImportOptions {
   expectedCandidateProfiles?: number;
-  allowProductionWrite?: boolean;
-  databaseRole?: string;
+  /** Server-side explicit opt-in for commit; default preview-only. */
+  allowGlobalImport?: boolean;
+  /** Configured target DB name from server env, matched against current_database(). */
+  configuredDatabaseName?: string;
+  /** Skip conflict/error profiles and insert only clean profiles (requires explicit user confirmation). */
+  skipConflicts?: boolean;
+  /** User confirmation for skipping conflicts; required when skipConflicts is true. */
+  confirmSkipConflicts?: boolean;
   connectivity?: GlobalConnectivity;
   sourceId?: string;
   limit?: number;
-  /** Runtime role is read-only when the active DB is shared with production. */
-  readOnlyRuntime?: boolean;
-  /** Current connected database name, checked before any commit. */
-  databaseName?: string;
-  /** Only allow commit on an explicitly confirmed DEV database. */
-  requireDevDatabase?: boolean;
 }
 
 interface SourceProfileRow {
@@ -216,8 +216,11 @@ export class GlobalMemmapImportService {
     if (options.expectedCandidateProfiles !== undefined && snapshot.candidateProfiles !== options.expectedCandidateProfiles) {
       return this.blockedResult(mode, snapshot, `Snapshot changed: expected ${options.expectedCandidateProfiles} candidate profiles, found ${snapshot.candidateProfiles}`);
     }
-    if (mode === 'commit' && (snapshot.candidateProfiles === 0 || snapshot.runtimeProfiles === 0)) {
-      return this.blockedResult(mode, snapshot, 'Empty source or runtime snapshot; commit blocked');
+    if (mode === 'commit') {
+      const envGuard = this.assertCommitAllowed(options);
+      if (envGuard) return this.blockedResult(mode, snapshot, envGuard);
+      const dbGuard = await this.assertDatabaseAndPrivileges(source, options);
+      if (dbGuard) return this.blockedResult(mode, snapshot, dbGuard);
     }
 
     const profiles = await source.query<SourceProfileRow[]>(`
@@ -412,16 +415,24 @@ export class GlobalMemmapImportService {
     counts.insertedRegisters = toInsert.reduce((sum, p) => sum + p.registerCount, 0);
 
     if (mode === 'commit' && (counts.conflict > 0 || counts.error > 0)) {
-      return {
-        success: false,
-        blocked: true,
-        mode,
-        transactionCommitted: false,
-        message: 'Conflict or error detected; commit blocked to protect existing data',
-        snapshot,
-        counts,
-        plans,
-      };
+      if (!options.skipConflicts || !options.confirmSkipConflicts) {
+        return {
+          success: false,
+          blocked: true,
+          mode,
+          transactionCommitted: false,
+          message: 'Conflict or error detected; confirm skipConflicts to insert only clean profiles',
+          snapshot,
+          counts,
+          plans,
+        };
+      }
+      for (const plan of plans) {
+        if (plan.status === 'conflict' || plan.status === 'error') plan.status = 'skipped-conflict';
+      }
+      counts.skipped += counts.conflict + counts.error;
+      counts.conflict = 0;
+      counts.error = 0;
     }
 
     if (mode === 'dry-run') {
@@ -435,19 +446,6 @@ export class GlobalMemmapImportService {
         counts,
         plans,
       };
-    }
-
-    if (mode === 'commit') {
-      if (options.readOnlyRuntime || this.isReadOnlyDatabase(source)) {
-        return this.blockedResult(mode, snapshot, 'Runtime database is read-only; commit blocked');
-      }
-      if (options.requireDevDatabase && options.databaseName !== 'itest_dev') {
-        return this.blockedResult(mode, snapshot, 'Commit requires an explicitly confirmed ITEST DEV database (itest_dev)');
-      }
-      const currentDb = text((source.options as any)?.database);
-      if (currentDb && /prod|platform/i.test(currentDb) && !(options.requireDevDatabase && options.databaseName === 'itest_dev')) {
-        return this.blockedResult(mode, snapshot, 'Shared/production database detected; only SELECT/dry-run allowed');
-      }
     }
 
     const actor = this.resolveActor(user);
@@ -522,6 +520,65 @@ export class GlobalMemmapImportService {
         plans,
       };
     }
+  }
+
+  /** Server-side opt-in + target DB verification; client payload cannot override. */
+  private assertCommitAllowed(options: GlobalImportOptions): string | null {
+    if (process.env.ITEST_GLOBAL_MEMMAP_IMPORT_ENABLED !== 'true') {
+      return 'Global memmap import is preview-only; set ITEST_GLOBAL_MEMMAP_IMPORT_ENABLED=true on the server to enable commit';
+    }
+    const configured = text(process.env.ITEST_GLOBAL_MEMMAP_TARGET_DB) || text(process.env.DB_NAME);
+    if (!configured) {
+      return 'Server target database is not configured (ITEST_GLOBAL_MEMMAP_TARGET_DB or DB_NAME)';
+    }
+    if (options.configuredDatabaseName && options.configuredDatabaseName !== configured) {
+      return 'Configured database name does not match server target database';
+    }
+    if (!text(process.env.ITEST_GLOBAL_MEMMAP_TARGET_DB)) {
+      return 'Set ITEST_GLOBAL_MEMMAP_TARGET_DB explicitly on the server to authorize the target database';
+    }
+    return null;
+  }
+
+  /** Verify current_database(), both schemas, and real INSERT privilege on target tables. */
+  private async assertDatabaseAndPrivileges(source: DataSource, options: GlobalImportOptions): Promise<string | null> {
+    const configured = text(process.env.ITEST_GLOBAL_MEMMAP_TARGET_DB)!;
+    const rows = await source.query<Array<{
+      current_database: string;
+      has_global: boolean;
+      has_runtime: boolean;
+      can_insert_profiles: boolean;
+      can_insert_registers: boolean;
+      can_update_profiles: boolean;
+      can_delete_profiles: boolean;
+    }>>(`
+      SELECT
+        current_database() AS current_database,
+        EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'memmap_global') AS has_global,
+        EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'memmap_manager') AS has_runtime,
+        has_table_privilege(current_user, 'memmap_manager.memmap_profiles', 'INSERT') AS can_insert_profiles,
+        has_table_privilege(current_user, 'memmap_manager.memmap_registers', 'INSERT') AS can_insert_registers,
+        has_table_privilege(current_user, 'memmap_manager.memmap_profiles', 'UPDATE') AS can_update_profiles,
+        has_table_privilege(current_user, 'memmap_manager.memmap_profiles', 'DELETE') AS can_delete_profiles
+    `);
+    const info = rows?.[0];
+    if (!info || info.current_database !== configured) {
+      return `Target database mismatch: current_database() is not the configured server target`;
+    }
+    if (options.configuredDatabaseName && options.configuredDatabaseName !== info.current_database) {
+      return 'Configured database name does not match current_database()';
+    }
+    if (!info.has_global || !info.has_runtime) {
+      return 'Required schemas memmap_global and memmap_manager must both exist';
+    }
+    if (!info.can_insert_profiles || !info.can_insert_registers) {
+      return 'Missing INSERT privilege on memmap_manager.memmap_profiles / memmap_registers';
+    }
+    // Import is insert-only; never rely on UPDATE/DELETE privilege.
+    if (info.can_update_profiles || info.can_delete_profiles) {
+      return 'Runtime role has UPDATE/DELETE on memmap_profiles; use a strictly insert-only role for global memmap import';
+    }
+    return null;
   }
 
   private async assertRuntimeGuard(
@@ -727,13 +784,6 @@ export class GlobalMemmapImportService {
 
   private lineageKey(sourceId: string, versionId: string, sheet: string, sku: string, fw: string | null): string {
     return crc32([sourceId, versionId, sheet, sku, fw || ''].join('|'));
-  }
-
-  private isReadOnlyDatabase(source: DataSource): boolean {
-    const config = source.options as any;
-    const user = text(config?.username);
-    if (user && /read|ro$/i.test(user)) return true;
-    return false;
   }
 
   private resolveActor(user?: any): string {

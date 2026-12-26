@@ -12,8 +12,6 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
 import { DynamicDatabaseService } from '../database/dynamic-database.service';
-import { MemmapProfileEntity } from '../core-models/memmap-profile.entity';
-import { MemmapRegisterEntity } from '../core-models/memmap-register.entity';
 import { GlobalMemmapImportService, GlobalImportOptions } from './global-memmap-import.service';
 
 @Controller()
@@ -24,11 +22,12 @@ export class MemmapGlobalImportController {
     private readonly globalImportService: GlobalMemmapImportService,
   ) {}
 
+  /** Client may only supply snapshot expectation and explicit skip-confirmation. */
   private options(body?: any): GlobalImportOptions {
     return {
       expectedCandidateProfiles: body?.expectedCandidateProfiles,
-      requireDevDatabase: body?.requireDevDatabase,
-      databaseName: body?.databaseName,
+      skipConflicts: body?.skipConflicts === true,
+      confirmSkipConflicts: body?.confirmSkipConflicts === true,
     };
   }
 
