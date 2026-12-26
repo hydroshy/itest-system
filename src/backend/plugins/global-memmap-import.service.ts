@@ -42,6 +42,8 @@ export interface GlobalProfilePlan {
   sku: string;
   profileHash: string | null;
   registerCount: number;
+  fwReleaseDate: string | null;
+  fwReleaseDateStatus: string | null;
   reason?: string;
 }
 
@@ -140,6 +142,48 @@ function text(value: unknown): string | null {
 
 function upperKey(value: unknown): string {
   return text(value)?.toUpperCase() || '';
+}
+
+const MONTH_ABBR = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+
+/** Independent validation of ISO YYYY-MM-DD and short_fw against source metadata. */
+function validateReleaseDate(metadata: Record<string, unknown> | null, shortFw: string | null): {
+  date: string | null;
+  status: string;
+  fullFw: string | null;
+} {
+  const iso = text(metadata?.fw_release_date);
+  const sourceStatus = text(metadata?.fw_release_date_status)?.toUpperCase() || null;
+  const metaFullFw = text(metadata?.fw_full_version)?.toUpperCase() || null;
+  if (!iso || !sourceStatus) return { date: iso, status: 'MISSING', fullFw: metaFullFw };
+  if (sourceStatus !== 'PASS') return { date: iso, status: sourceStatus, fullFw: metaFullFw };
+
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!match) return { date: iso, status: 'INVALID', fullFw: metaFullFw };
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return { date: iso, status: 'INVALID', fullFw: metaFullFw };
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+    return { date: iso, status: 'INVALID', fullFw: metaFullFw };
+  }
+  if (!shortFw || !/^\d+$/.test(shortFw)) return { date: iso, status: 'INVALID_SHORT_FW', fullFw: metaFullFw };
+
+  const short = String(Number(shortFw));
+  // fw_full_version = <short>F<MMDD> (e.g. short 2, 09/Nov/2026 -> 2F1109);
+  // full 4-digit year is preserved separately in source_metadata / fw_release_date.
+  const expectedFull = `${short}F${String(month).padStart(2, '0')}${String(day).padStart(2, '0')}`;
+  const expectedSheet = `${String(day).padStart(2, '0')}/${MONTH_ABBR[month - 1]}/${year}`;
+  const sheetDate = text(metadata?.fw_release_date_sheet);
+  const listDate = text(metadata?.fw_release_date_list);
+
+  if (metaFullFw && metaFullFw !== expectedFull) return { date: iso, status: 'MISMATCH', fullFw: metaFullFw };
+  if (sheetDate && sheetDate.toUpperCase() !== expectedSheet) return { date: iso, status: 'MISMATCH', fullFw: metaFullFw };
+  if (listDate && listDate.toUpperCase() !== expectedSheet && listDate !== iso) {
+    return { date: iso, status: 'MISMATCH', fullFw: metaFullFw };
+  }
+  return { date: iso, status: 'PASS', fullFw: expectedFull };
 }
 
 function normalizeDataType(value: unknown): string | null {
@@ -306,6 +350,12 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
       if (dbGuard) return this.blockedResult(mode, snapshot, dbGuard);
       const userGuard = await this.assertImporterIdentity(source);
       if (userGuard) return this.blockedResult(mode, snapshot, userGuard);
+      if (options.expectedCandidateProfiles !== undefined && options.expectedCandidateProfiles !== snapshot.candidateProfiles) {
+        return this.blockedResult(mode, snapshot, `Snapshot changed: expected ${options.expectedCandidateProfiles} candidate profiles, found ${snapshot.candidateProfiles}`);
+      }
+      if (snapshot.candidateProfiles === 0 || snapshot.runtimeProfiles === 0) {
+        return this.blockedResult(mode, snapshot, 'Empty source or runtime snapshot; commit blocked');
+      }
     }
 
     const profiles = await source.query<SourceProfileRow[]>(`
@@ -453,7 +503,8 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
       const itemCode = text(profile.sku) || aliases[0] || '';
       const rawRegs = registersByKey.get(key) || [];
       const shortFw = text(profile.fw_version);
-      const fullFw = this.resolveFullFw(profile, aliases, itemCodeRows, shortFw);
+      const release = validateReleaseDate(profile.metadata, shortFw);
+      const fullFw = release.status === 'PASS' ? release.fullFw : this.resolveFullFw(profile, aliases, itemCodeRows, shortFw);
       const allAliases = [...new Set([itemCode, ...aliases].filter((v): v is string => Boolean(v)))];
 
       const plan: GlobalProfilePlan = {
@@ -472,11 +523,16 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
         sku: profile.sku,
         profileHash: text(profile.profile_hash),
         registerCount: rawRegs.length,
+        fwReleaseDate: release.date,
+        fwReleaseDateStatus: release.status,
       };
 
       if (seenKeys.has(key) || existingKeys.has(key)) {
         plan.status = 'skip-duplicate';
         plan.reason = 'Already imported (global_profile_key)';
+      } else if (release.status !== 'PASS') {
+        plan.status = 'error';
+        plan.reason = `Release date validation ${release.status}${release.date ? ` (${release.date})` : ''}; blocked from insert`;
       } else if (!itemCode || rawRegs.length === 0) {
         plan.status = 'error';
         plan.reason = !itemCode ? 'Missing item_code' : 'No registers in latest_registers';
@@ -540,6 +596,20 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
           plans,
         };
       }
+      // Release-date errors are never skipped: they are validation failures, not identity conflicts.
+      const dateErrors = plans.filter((p) => p.status === 'error' && p.fwReleaseDateStatus && p.fwReleaseDateStatus !== 'PASS');
+      if (dateErrors.length > 0) {
+        return {
+          success: false,
+          blocked: true,
+          mode,
+          transactionCommitted: false,
+          message: `${dateErrors.length} profiles failed release-date validation; commit blocked`,
+          snapshot,
+          counts,
+          plans,
+        };
+      }
       for (const plan of plans) {
         if (plan.status === 'conflict' || plan.status === 'error') plan.status = 'skipped-conflict';
       }
@@ -590,6 +660,7 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
             fwVersion: plan.fwVersion,
             sku: plan.sku,
             longFw: plan.fwVersion,
+          dateCreate: plan.fwReleaseDate ? new Date(`${plan.fwReleaseDate}T00:00:00Z`) : null,
             shortFw: plan.shortFw,
             decCheck: true,
             hexCheck: true,
