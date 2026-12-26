@@ -317,18 +317,50 @@ async function runTests() {
   assert.ok(conflictPlan?.reason?.includes('maps to 2 candidate profiles'));
   assert.strictEqual(conflict.counts.conflict, 2);
 
-  // 7. Existing manual profile matching item_code + fw_version blocks overwrite.
+  // 7. Existing manual profile with long fw_version (7F0121) + short_fw (7) + alias item_code must conflict
+  //    against source profile with fw_version='7' (the real false-negative case).
   const manualFixtures = makeFixtures();
   const manualDs = makeDataSource(manualFixtures);
   (service as any).importerPool = manualDs.source;
   manualDs.runtimeProfiles.push({
-    id: 'manual-2', item_code: 'DI-3', fw_version: '3', short_fw: '3',
-    sku: 'WSLRW-DI', source_type: 'manual', global_profile_key: null,
+    id: 'manual-2', item_code: 'ATH-6', fw_version: '7F0121', short_fw: '7',
+    sku: 'WSLRW-ATH-07', source_type: 'manual', global_profile_key: null,
+  });
+  // Source profile whose short_fw matches the manual short_fw '7'
+  manualFixtures.profiles.push({
+    source_id: 'lorawan', version_id: '10', sheet: 'ATH-6', sku: 'WSLRW-ATH-07',
+    fw_version: '7', hw_version: '1.0', status: 'Final', validation_status: 'PASS',
+    register_count: 1, candidate: true, profile_hash: 'h7m', metadata: null,
+  });
+  manualFixtures.registers.push({
+    source_id: 'lorawan', version_id: '10', sheet: 'ATH-6', sku: 'WSLRW-ATH-07', fw_version: '7', hw_version: '1.0',
+    source_row: 1, address: 0, address_hex: '0x0000', fc_read: '0x03', fc_write: null,
+    register_count: '1', parameter: 'ATH7', value_range: '0..1', default_value: 0,
+    format: 'uint16', downlink_flag: 'No', rd1: 'Yes', comment: 'ATH7', engineering: 'Yes',
+    end_user: '0', full_template: 'Yes', raw_cells: { 'No.': '1' },
+  });
+  manualFixtures.itemCodes.push({
+    source_id: 'lorawan', version_id: '10', sheet: 'ATH-6', sku: 'WSLRW-ATH-07', fw_version: '7', hw_version: '1.0', item_code: 'ATH-6',
   });
   const manualConflict = await service.run('dry-run');
-  const manualPlan = manualConflict.plans.find((p) => p.itemCode === 'WSLRW-DI');
+  const manualPlan = manualConflict.plans.find((p) => p.itemCode === 'WSLRW-ATH-07');
   assert.strictEqual(manualPlan?.status, 'conflict');
+  assert.ok(manualPlan?.reason?.includes('short_fw 7') || manualPlan?.reason?.includes('item_code + short_fw'));
   assert.ok(manualPlan?.reason?.includes('manual data protected'));
+
+  // 7a. Full fw_version mismatch but short_fw match still conflicts.
+  const shortOnlyFixtures = makeFixtures();
+  const shortOnlyDs = makeDataSource(shortOnlyFixtures);
+  (service as any).importerPool = shortOnlyDs.source;
+  shortOnlyDs.runtimeProfiles.push({
+    id: 'manual-3', item_code: 'ATH-6', fw_version: '6F0121', short_fw: '6',
+    sku: 'WSLRW-ATH-06', source_type: 'manual', global_profile_key: null,
+  });
+  const shortOnly = await service.run('dry-run');
+  const shortPlan = shortOnly.plans.find((p) => p.itemCode === 'WSLRW-ATH-06');
+  assert.strictEqual(shortPlan?.status, 'conflict');
+  assert.ok(shortPlan?.reason?.includes('short_fw') || shortPlan?.reason?.includes('fw_version'));
+  assert.ok(shortOnly.plans.find((p) => p.itemCode === 'WSSFC-ATH')?.status === 'insert');
 
   // 7b. Conflict blocks commit without explicit skip+confirm.
   const manualCommit = await service.run('commit');
@@ -347,7 +379,7 @@ async function runTests() {
   assert.strictEqual(skipped.counts.conflict, 0);
   assert.strictEqual(skipped.counts.error, 0);
   assert.strictEqual(skipped.counts.skipped, 1);
-  assert.strictEqual(manualDs.runtimeProfiles.length, 4);
+  assert.strictEqual(manualDs.runtimeProfiles.length, 2);
 
   // 8. DB guards: current_database mismatch, missing schemas, missing INSERT, UPDATE/DELETE privilege.
   const mismatchDs = makeDataSource(makeFixtures());

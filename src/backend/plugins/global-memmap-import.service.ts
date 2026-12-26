@@ -427,11 +427,19 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
     const existingKeys = new Set(
       existingProfiles.map((p) => p.global_profile_key).filter((v): v is string => Boolean(v)),
     );
+    // Index full fw_version separately from short_fw: runtime memmap_profiles stores
+    // long fw_version (e.g. 7F0121) while short_fw (e.g. 7) matches source fw_version.
     const existingByIdentity = new Map<string, typeof existingProfiles[number]>();
+    const existingByShortIdentity = new Map<string, typeof existingProfiles[number]>();
     for (const p of existingProfiles) {
-      const code = upperKey(p.item_code || p.sku);
       const fw = upperKey(p.fw_version);
-      if (code && fw) existingByIdentity.set(`${code}|${fw}`, p);
+      const shortFw = upperKey(p.short_fw);
+      for (const rawCode of [p.item_code, p.sku]) {
+        const code = upperKey(rawCode);
+        if (!code) continue;
+        if (fw) existingByIdentity.set(`${code}|${fw}`, p);
+        if (shortFw) existingByShortIdentity.set(`${code}|${shortFw}`, p);
+      }
     }
 
     const plans: GlobalProfilePlan[] = [];
@@ -475,6 +483,9 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
       } else if (fwAliasConflicts.has(key)) {
         plan.status = 'conflict';
         plan.reason = `FW alias collision: ${fwAliasConflicts.get(key)}`;
+      } else if (existingByShortIdentity.has(`${itemCode.toUpperCase()}|${shortFw || ''}`)) {
+        plan.status = 'conflict';
+        plan.reason = 'Existing runtime profile matches item_code + short_fw; manual data protected';
       } else if (existingByIdentity.has(`${itemCode.toUpperCase()}|${fullFw || ''}`)) {
         plan.status = 'conflict';
         plan.reason = 'Existing runtime profile matches item_code + fw_version; manual data protected';
@@ -486,10 +497,10 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
             manualCollision = `Existing runtime profile matches alias ${alias} + ${fullFw}; manual data protected`;
             break;
           }
-          if (shortFw && /^\d+$/.test(shortFw)) {
-            const shortFwCollision = existingByIdentity.get(`${alias.toUpperCase()}|${shortFw.toUpperCase()}`);
+          if (shortFw) {
+            const shortFwCollision = existingByShortIdentity.get(`${alias.toUpperCase()}|${shortFw.toUpperCase()}`);
             if (shortFwCollision) {
-              manualCollision = `Existing runtime profile matches alias ${alias} + short_fw ${shortFw}; manual data protected`;
+              manualCollision = `Existing runtime profile matches alias ${alias} + short_fw ${shortFw} (existing short_fw=${shortFwCollision.short_fw}, fw_version=${shortFwCollision.fw_version}); manual data protected`;
               break;
             }
           }
