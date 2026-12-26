@@ -127,9 +127,9 @@ const DATA_TYPES = new Set([
   'int16', 'uint16', 'int32', 'uint32', 'float32', 'float64', 'boolean', 'string', 'hex',
 ]);
 
-const CONNECTIVITY_SHEETS: Record<GlobalConnectivity, string[]> = {
-  LoRaWAN: ['WSLRW'],
-  Sigfox: ['WSSFC'],
+const CONNECTIVITY_SOURCES: Record<GlobalConnectivity, string[]> = {
+  LoRaWAN: ['lorawan'],
+  Sigfox: ['sigfox'],
 };
 
 function text(value: unknown): string | null {
@@ -330,7 +330,24 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
       ORDER BY source_id, version_id, sheet, sku, fw_version
     `);
 
-    const qualified = profiles.filter((p) => this.connectivityOf(p.sheet) !== undefined);
+    const unknownSource = profiles.filter((p) => this.connectivityOf(p.source_id) === undefined);
+    if (unknownSource.length > 0) {
+      const sample = unknownSource.slice(0, 5).map((p) => `${p.source_id}/${p.sheet}`).join(', ');
+      return {
+        success: false,
+        blocked: true,
+        mode,
+        transactionCommitted: false,
+        message: `Unknown source_id in candidate profiles (${unknownSource.length}): ${sample}; expected lorawan or sigfox`,
+        snapshot,
+        counts: { eligible: 0, inserted: 0, insertedRegisters: 0, skipped: 0, conflict: 0, error: unknownSource.length },
+        plans: [],
+      };
+    }
+    const qualified = profiles.filter((p) => this.connectivityOf(p.source_id) !== undefined);
+    if (qualified.length !== snapshot.candidateProfiles) {
+      return this.blockedResult(mode, snapshot, `Candidate count mismatch: snapshot ${snapshot.candidateProfiles}, qualified ${qualified.length}`);
+    }
     const [registerRows, itemCodeRows, existingProfiles] = await Promise.all([
       source.query<SourceRegisterRow[]>(`
         SELECT
@@ -423,7 +440,7 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
 
     for (const profile of qualified) {
       const key = this.lineageKey(profile.source_id, profile.version_id, profile.sheet, profile.sku, profile.fw_version);
-      const connectivity = this.connectivityOf(profile.sheet)!;
+      const connectivity = this.connectivityOf(profile.source_id)!;
       const aliases = aliasesByKey.get(key) || [];
       const itemCode = text(profile.sku) || aliases[0] || '';
       const rawRegs = registersByKey.get(key) || [];
@@ -520,13 +537,17 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
       counts.error = 0;
     }
 
+    if (plans.length !== qualified.length) {
+      return this.blockedResult(mode, snapshot, `Plan count mismatch: ${plans.length} plans for ${qualified.length} qualified profiles`);
+    }
+
     if (mode === 'dry-run') {
       return {
         success: true,
         blocked: false,
         mode,
         transactionCommitted: false,
-        message: 'Dry-run preview completed; no rows written',
+        message: `Preview only (dry-run): Would insert ${counts.inserted} profiles / ${counts.insertedRegisters} registers; 0 rows actually written. Skipped ${counts.skipped}, conflict ${counts.conflict}, error ${counts.error}.`,
         snapshot,
         counts,
         plans,
@@ -697,13 +718,19 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
   private async readSnapshot(source: DataSource): Promise<GlobalSnapshot> {
     const rows = await source.query<Array<{
       connectivity: GlobalConnectivity;
+      source_id: string;
       sheet: string;
       profiles: number;
       registers: number;
       item_codes: number;
     }>>(`
       SELECT
-        CASE WHEN UPPER(sheet) LIKE 'WSLRW%' THEN 'LoRaWAN' ELSE 'Sigfox' END AS connectivity,
+        CASE
+          WHEN LOWER(TRIM(source_id::text)) = 'lorawan' THEN 'LoRaWAN'
+          WHEN LOWER(TRIM(source_id::text)) = 'sigfox' THEN 'Sigfox'
+          ELSE 'UNKNOWN'
+        END AS connectivity,
+        source_id::text AS source_id,
         sheet,
         COUNT(*)::int AS profiles,
         SUM(register_count)::int AS registers,
@@ -713,8 +740,8 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
         AND status = 'Final'
         AND validation_status = 'PASS'
         AND register_count > 0
-      GROUP BY sheet
-      ORDER BY sheet
+      GROUP BY source_id, sheet
+      ORDER BY source_id, sheet
     `);
     let itemCodeRows = 0;
     try {
@@ -739,13 +766,16 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
     const bySheet: Record<string, number> = {};
     let loraProfiles = 0;
     let sigfoxProfiles = 0;
+    let unknownProfiles = 0;
     for (const r of rows) {
-      bySheet[r.sheet] = Number(r.profiles || 0);
+      const key = `${r.source_id}/${r.sheet}`;
+      bySheet[key] = Number(r.profiles || 0);
       if (r.connectivity === 'LoRaWAN') loraProfiles += Number(r.profiles || 0);
-      else sigfoxProfiles += Number(r.profiles || 0);
+      else if (r.connectivity === 'Sigfox') sigfoxProfiles += Number(r.profiles || 0);
+      else unknownProfiles += Number(r.profiles || 0);
     }
     return {
-      candidateProfiles: loraProfiles + sigfoxProfiles,
+      candidateProfiles: loraProfiles + sigfoxProfiles + unknownProfiles,
       loraProfiles,
       sigfoxProfiles,
       bySheet,
@@ -874,10 +904,11 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
     };
   }
 
-  private connectivityOf(sheet: string): GlobalConnectivity | undefined {
-    const s = upperKey(sheet);
-    if (CONNECTIVITY_SHEETS.LoRaWAN.some((prefix) => s.startsWith(prefix))) return 'LoRaWAN';
-    if (CONNECTIVITY_SHEETS.Sigfox.some((prefix) => s.startsWith(prefix))) return 'Sigfox';
+  private connectivityOf(sourceId: string | null | undefined): GlobalConnectivity | undefined {
+    const s = text(sourceId)?.toLowerCase().trim();
+    if (!s) return undefined;
+    if (CONNECTIVITY_SOURCES.LoRaWAN.includes(s)) return 'LoRaWAN';
+    if (CONNECTIVITY_SOURCES.Sigfox.includes(s)) return 'Sigfox';
     return undefined;
   }
 
