@@ -1,0 +1,413 @@
+import 'reflect-metadata';
+import * as assert from 'assert';
+import { GlobalMemmapImportService } from '../src/backend/plugins/global-memmap-import.service';
+
+type Row = Record<string, any>;
+
+function makeFixtures() {
+  const profiles: Row[] = [
+    // LoRaWAN qualified
+    {
+      source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-ATH-06',
+      fw_version: '6', hw_version: '1.0', status: 'Final', validation_status: 'PASS',
+      register_count: 2, candidate: true, profile_hash: 'h1', metadata: { origin: 'global' },
+    },
+    {
+      source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-DI',
+      fw_version: '3', hw_version: '1.0', status: 'Final', validation_status: 'PASS',
+      register_count: 1, candidate: true, profile_hash: 'h2', metadata: null,
+    },
+    // Sigfox qualified
+    {
+      source_id: 'SRC-2', version_id: '20', sheet: 'WSSFC', sku: 'WSSFC-ATH',
+      fw_version: '2', hw_version: '1.0', status: 'Final', validation_status: 'PASS',
+      register_count: 1, candidate: true, profile_hash: 'h3', metadata: null,
+    },
+    // Excluded: Draft, Checked, warning, candidate=false, zero registers, unsupported sheet
+    {
+      source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-DRAFT',
+      fw_version: '6', hw_version: '1.0', status: 'Draft', validation_status: 'PASS',
+      register_count: 1, candidate: true, profile_hash: 'h4', metadata: null,
+    },
+    {
+      source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-CHECKED',
+      fw_version: '6', hw_version: '1.0', status: 'Checked', validation_status: 'PASS',
+      register_count: 1, candidate: true, profile_hash: 'h5', metadata: null,
+    },
+    {
+      source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-WARN',
+      fw_version: '6', hw_version: '1.0', status: 'Final', validation_status: 'WARNING',
+      register_count: 1, candidate: true, profile_hash: 'h6', metadata: null,
+    },
+    {
+      source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-NOTCAND',
+      fw_version: '6', hw_version: '1.0', status: 'Final', validation_status: 'PASS',
+      register_count: 1, candidate: false, profile_hash: 'h7', metadata: null,
+    },
+    {
+      source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-ZERO',
+      fw_version: '6', hw_version: '1.0', status: 'Final', validation_status: 'PASS',
+      register_count: 0, candidate: true, profile_hash: 'h8', metadata: null,
+    },
+    {
+      source_id: 'SRC-1', version_id: '10', sheet: 'UNKNOWN', sku: 'OTHER-1',
+      fw_version: '6', hw_version: '1.0', status: 'Final', validation_status: 'PASS',
+      register_count: 1, candidate: true, profile_hash: 'h9', metadata: null,
+    },
+  ];
+
+  const registers: Row[] = [
+    // WSLRW-ATH-06 (no fc_write => read, preserves hex/format/range/default/downlink)
+    {
+      source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-ATH-06', fw_version: '6', hw_version: '1.0',
+      source_row: 1, address: 303, address_hex: '0x012F', fc_read: '0x03', fc_write: null,
+      register_count: '2', parameter: 'Temperature', value_range: '-40..85', default_value: { min: 0 },
+      format: 'float32', downlink_flag: 'No', rd1: 'Yes', comment: 'Ambient', engineering: 'Yes',
+      end_user: '0', full_template: 'Yes', raw_cells: { 'No.': '1' },
+    },
+    {
+      source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-ATH-06', fw_version: '6', hw_version: '1.0',
+      source_row: 2, address: 305, address_hex: '0x0131', fc_read: '0x03', fc_write: '0x06',
+      register_count: '1', parameter: 'Humidity', value_range: '0..100', default_value: 50,
+      format: 'uint16', downlink_flag: 'Yes', rd1: 'Yes', comment: 'RH', engineering: 'Yes',
+      end_user: '50', full_template: 'Yes', raw_cells: { 'No.': '2' },
+    },
+    // WSLRW-DI (short_fw=3 also maps to EXTRA-3 => FW alias collision)
+    {
+      source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-DI', fw_version: '3', hw_version: '1.0',
+      source_row: 1, address: 0, address_hex: '0x0000', fc_read: '0x03', fc_write: null,
+      register_count: '1', parameter: 'DI Status', value_range: '0..1', default_value: 0,
+      format: 'uint16', downlink_flag: 'No', rd1: 'Yes', comment: 'Digital input', engineering: 'Yes',
+      end_user: '0', full_template: 'Yes', raw_cells: { 'No.': '1' },
+    },
+    // WSSFC-ATH (Sigfox, 96 rows have no fc_write)
+    {
+      source_id: 'SRC-2', version_id: '20', sheet: 'WSSFC', sku: 'WSSFC-ATH', fw_version: '2', hw_version: '1.0',
+      source_row: 1, address: 0, address_hex: '0x0000', fc_read: '0x03', fc_write: null,
+      register_count: '1', parameter: 'Sigfox Temp', value_range: '-40..85', default_value: 0,
+      format: 'int16', downlink_flag: 'No', rd1: 'Yes', comment: 'Sigfox', engineering: 'Yes',
+      end_user: '0', full_template: 'Yes', raw_cells: { 'No.': '1' },
+    },
+  ];
+
+  const itemCodes: Row[] = [
+    { source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-ATH-06', fw_version: '6', hw_version: '1.0', item_code: 'ATH-6' },
+    { source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-ATH-06', fw_version: '6', hw_version: '1.0', item_code: 'WSLRW-ATH-06' },
+    { source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-DI', fw_version: '3', hw_version: '1.0', item_code: 'DI-3' },
+    { source_id: 'SRC-2', version_id: '20', sheet: 'WSSFC', sku: 'WSSFC-ATH', fw_version: '2', hw_version: '1.0', item_code: 'WSSFC-ATH' },
+  ];
+
+  return { profiles, registers, itemCodes };
+}
+
+function makeDataSource(fixtures: ReturnType<typeof makeFixtures>) {
+  const runtimeProfiles: Row[] = [
+    { id: 'manual-1', item_code: 'MANUAL-1', fw_version: '7F0121', short_fw: '7', sku: 'MANUAL-1', source_type: 'manual', global_profile_key: null, source_id: null, version_id: null },
+  ];
+  const runtimeRegisters: Row[] = [{ id: 'reg-manual', profile_id: 'manual-1' }];
+  const calls: string[] = [];
+
+  const dbInfo = {
+    current_database: 'itest_platform',
+    current_user: 'memmap_importer',
+    has_global: true,
+    has_runtime: true,
+    can_insert_profiles: true,
+    can_insert_registers: true,
+    can_update_profiles: false,
+    can_delete_profiles: false,
+  };
+  const query = async (sql: string, params?: any[]) => {
+    calls.push(sql);
+    if (sql.includes('current_database() AS current_database')) return [dbInfo];
+    if (sql.trim() === 'SELECT current_user') return [{ current_user: dbInfo.current_user }];
+    if (sql.includes('FROM memmap_global.firmware_profiles') && sql.includes('GROUP BY')) {
+      return [
+        { connectivity: 'LoRaWAN', sheet: 'WSLRW', profiles: 2, registers: 3, item_codes: 0 },
+        { connectivity: 'Sigfox', sheet: 'WSSFC', profiles: 1, registers: 1, item_codes: 0 },
+      ];
+    }
+    if (sql.includes('FROM memmap_global.firmware_profiles')) {
+      return fixtures.profiles.filter((p) => p.candidate === true && p.status === 'Final' && p.validation_status === 'PASS' && p.register_count > 0);
+    }
+    if (sql.includes('FROM memmap_global.latest_registers')) return fixtures.registers;
+    if (sql.includes('FROM memmap_global.latest_item_codes')) return fixtures.itemCodes;
+    if (sql.includes('COUNT(*)::int AS count FROM memmap_global.latest_item_codes')) return [{ count: fixtures.itemCodes.length }];
+    if (sql.includes('FROM memmap_manager.memmap_profiles') && sql.includes('SELECT id, item_code')) {
+      return runtimeProfiles.map((p) => ({
+        id: p.id,
+        item_code: p.item_code ?? p.itemCode ?? null,
+        fw_version: p.fw_version ?? p.fwVersion ?? null,
+        short_fw: p.short_fw ?? p.shortFw ?? null,
+        sku: p.sku ?? null,
+        source_type: p.source_type ?? p.sourceType ?? null,
+        global_profile_key: p.global_profile_key ?? p.globalProfileKey ?? null,
+        source_id: p.source_id ?? p.sourceId ?? null,
+        version_id: p.version_id ?? p.versionId ?? null,
+      }));
+    }
+    if (sql.includes('SELECT COUNT(*)::int FROM memmap_manager.memmap_profiles')) {
+      return [{ profiles: runtimeProfiles.length, registers: runtimeRegisters.length }];
+    }
+    return [];
+  };
+
+  const profileRepo = {
+    findOne: async ({ where }: any) => runtimeProfiles.find((p) => p.global_profile_key === where.globalProfileKey) || null,
+    create: (dto: any) => ({ id: `glob-${runtimeProfiles.length + 1}`, ...dto }),
+    save: async (entity: any) => { runtimeProfiles.push(entity); return entity; },
+  };
+  const registerRepo = {
+    create: (dtos: any[]) => dtos.map((dto) => ({ id: `reg-${Math.random()}`, ...dto })),
+    save: async (entities: any[]) => { runtimeRegisters.push(...entities); return entities; },
+  };
+  const manager = {
+    getRepository: (target: any) => {
+      if (target?.name === 'MemmapProfileEntity') return profileRepo;
+      if (target?.name === 'MemmapRegisterEntity') return registerRepo;
+      throw new Error(`Unexpected repository target: ${target?.name}`);
+    },
+  };
+  const source: any = {
+    isInitialized: true,
+    options: { username: 'memmap_importer' },
+    query,
+    transaction: async (cb: any) => cb(manager),
+  };
+  return { source, runtimeProfiles, runtimeRegisters, calls, dbInfo };
+}
+
+async function runTests() {
+  const service = new GlobalMemmapImportService();
+  const fixtures = makeFixtures();
+  const { source, runtimeProfiles, runtimeRegisters, calls, dbInfo } = makeDataSource(fixtures);
+  // Inject mock pool so run()/getEligible() use it without touching a real DB.
+  (service as any).importerPool = source;
+  const savedEnv = { ...process.env };
+  const resetEnv = () => {
+    delete process.env.ITEST_GLOBAL_MEMMAP_IMPORT_ENABLED;
+    delete process.env.ITEST_GLOBAL_MEMMAP_TARGET_DB;
+    delete process.env.ITEST_GLOBAL_MEMMAP_USER;
+    delete process.env.ITEST_GLOBAL_MEMMAP_PASSWORD;
+    Object.assign(process.env, savedEnv);
+  };
+  const enableCommit = () => {
+    process.env.ITEST_GLOBAL_MEMMAP_IMPORT_ENABLED = 'true';
+    process.env.ITEST_GLOBAL_MEMMAP_TARGET_DB = 'itest_platform';
+    process.env.ITEST_GLOBAL_MEMMAP_USER = 'memmap_importer';
+    process.env.ITEST_GLOBAL_MEMMAP_PASSWORD = 'test-only-no-secret';
+  };
+
+  // 1. Snapshot is dynamic, not hardcoded.
+  const snapshot = await service.getEligible();
+  assert.strictEqual(snapshot.candidateProfiles, 3);
+  assert.strictEqual(snapshot.loraProfiles, 2);
+  assert.strictEqual(snapshot.sigfoxProfiles, 1);
+  assert.strictEqual(snapshot.runtimeProfiles, 1);
+
+  // 2. Dry-run never writes.
+  const dry = await service.run('dry-run', { username: 'tester' }, { expectedCandidateProfiles: 3 });
+  console.log('DRY PLANS:', dry.plans.map((p) => `${p.itemCode}:${p.status}:${p.reason || ''}`).join(' | '));
+  assert.strictEqual(dry.success, true);
+  assert.strictEqual(dry.blocked, false);
+  assert.strictEqual(dry.transactionCommitted, false);
+  assert.strictEqual(dry.counts.eligible, 3);
+  assert.strictEqual(dry.counts.inserted, 3);
+  assert.strictEqual(dry.counts.insertedRegisters, 4);
+  assert.strictEqual(dry.counts.conflict, 0);
+  assert.strictEqual(runtimeProfiles.length, 1);
+  assert.strictEqual(runtimeRegisters.length, 1);
+
+  // 3. Default is preview-only; commit without server env is blocked.
+  const blockedDefault = await service.run('commit', undefined, { expectedCandidateProfiles: 3 });
+  assert.strictEqual(blockedDefault.blocked, true);
+  assert.ok(blockedDefault.message.includes('preview-only'));
+  assert.strictEqual(blockedDefault.transactionCommitted, false);
+  assert.strictEqual(runtimeProfiles.length, 1);
+
+  // 4. Commit with server env opt-in + target DB match + insert-only privileges.
+  enableCommit();
+  const committed = await service.run('commit', { username: 'tester' }, { expectedCandidateProfiles: 3 });
+  assert.strictEqual(committed.success, true);
+  assert.strictEqual(committed.transactionCommitted, true);
+  assert.strictEqual(committed.counts.inserted, 3);
+  assert.strictEqual(committed.counts.insertedRegisters, 4);
+  assert.strictEqual(runtimeProfiles.length, 4);
+  assert.strictEqual(runtimeRegisters.length, 5);
+
+  const inserted = runtimeProfiles.find((p) => p.itemCode === 'WSLRW-ATH-06');
+  assert.ok(inserted, 'LoRaWAN profile inserted');
+  assert.strictEqual(inserted.sourceType, 'memmap_global');
+  assert.deepStrictEqual(inserted.itemCodeAliases, ['ATH-6', 'WSLRW-ATH-06']);
+  assert.strictEqual(inserted.sourceHwVersion, '1.0');
+  assert.strictEqual(inserted.sourceProfileHash, 'h1');
+  assert.strictEqual(inserted.sourceConnectivity, 'LoRaWAN');
+  assert.ok(inserted.globalProfileKey);
+
+  const regs = runtimeRegisters.filter((r) => r.profileId === inserted.id);
+  assert.strictEqual(regs.length, 2);
+  assert.strictEqual(regs[0].address, 303);
+  assert.strictEqual(regs[0].modbusRegisterHex, '0x012F');
+  assert.strictEqual(regs[0].accessMode, 'read', 'Empty fc_write must not imply write permission');
+  assert.strictEqual(regs[0].format, 'float32');
+  assert.strictEqual(regs[0].range, '-40..85');
+  assert.strictEqual(regs[0].endUserDefault, '0');
+  assert.strictEqual(regs[0].downlink5, 'No');
+  assert.strictEqual(regs[1].accessMode, 'readwrite', 'Read + write FC => readwrite');
+  assert.strictEqual(regs[1].numRegisters, 1);
+
+  const sigfox = runtimeProfiles.find((p) => p.itemCode === 'WSSFC-ATH');
+  assert.ok(sigfox);
+  assert.strictEqual(sigfox.sourceConnectivity, 'Sigfox');
+
+  // 5. Second commit is idempotent (no duplicates).
+  const before = calls.length;
+  const repeat = await service.run('commit', { username: 'tester' }, { expectedCandidateProfiles: 3 });
+  console.log('REPEAT PLANS:', repeat.plans.map((p) => `${p.itemCode}:${p.status}:${p.reason || ''}`).join(' | '));
+  assert.strictEqual(repeat.success, true);
+  assert.strictEqual(repeat.counts.inserted, 0);
+  assert.strictEqual(repeat.counts.skipped, 3);
+  assert.strictEqual(runtimeProfiles.length, 4);
+  assert.strictEqual(runtimeRegisters.length, 5);
+  assert.ok(calls.length > before, 'Snapshot re-checked on second import');
+
+  // 6. FW alias collision: same (item_code alias, short_fw) maps to multiple candidate profiles => conflict.
+  const collisionFixtures = makeFixtures();
+  collisionFixtures.profiles.push({
+    source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-DI',
+    fw_version: '6', hw_version: '1.0', status: 'Final', validation_status: 'PASS',
+    register_count: 1, candidate: true, profile_hash: 'h10', metadata: null,
+  });
+  collisionFixtures.registers.push({
+    source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-DI', fw_version: '6', hw_version: '1.0',
+    source_row: 1, address: 0, address_hex: '0x0000', fc_read: '0x03', fc_write: null,
+    register_count: '1', parameter: 'DI Alt', value_range: '0..1', default_value: 0,
+    format: 'uint16', downlink_flag: 'No', rd1: 'Yes', comment: 'Alt', engineering: 'Yes',
+    end_user: '0', full_template: 'Yes', raw_cells: { 'No.': '1' },
+  });
+  collisionFixtures.itemCodes.push({
+    source_id: 'SRC-1', version_id: '10', sheet: 'WSLRW', sku: 'WSLRW-DI', fw_version: '6', hw_version: '1.0', item_code: 'ATH-6',
+  });
+  const collisionDs = makeDataSource(collisionFixtures);
+  (service as any).importerPool = collisionDs.source;
+  const conflict = await service.run('dry-run');
+  const conflictPlan = conflict.plans.find((p) => p.itemCode === 'WSLRW-ATH-06');
+  assert.strictEqual(conflictPlan?.status, 'conflict');
+  assert.ok(conflictPlan?.reason?.includes('maps to 2 candidate profiles'));
+  assert.strictEqual(conflict.counts.conflict, 2);
+
+  // 7. Existing manual profile matching item_code + fw_version blocks overwrite.
+  const manualFixtures = makeFixtures();
+  const manualDs = makeDataSource(manualFixtures);
+  (service as any).importerPool = manualDs.source;
+  manualDs.runtimeProfiles.push({
+    id: 'manual-2', item_code: 'DI-3', fw_version: '3', short_fw: '3',
+    sku: 'WSLRW-DI', source_type: 'manual', global_profile_key: null,
+  });
+  const manualConflict = await service.run('dry-run');
+  const manualPlan = manualConflict.plans.find((p) => p.itemCode === 'WSLRW-DI');
+  assert.strictEqual(manualPlan?.status, 'conflict');
+  assert.ok(manualPlan?.reason?.includes('manual data protected'));
+
+  // 7b. Conflict blocks commit without explicit skip+confirm.
+  const manualCommit = await service.run('commit');
+  assert.strictEqual(manualCommit.blocked, true);
+  assert.strictEqual(manualCommit.transactionCommitted, false);
+  assert.strictEqual(manualDs.runtimeProfiles.length, 2);
+
+  // 7c. With skipConflicts + confirmSkipConflicts, only clean profiles are inserted.
+  const skipped = await service.run('commit', { username: 'tester' }, {
+    skipConflicts: true,
+    confirmSkipConflicts: true,
+  });
+  assert.strictEqual(skipped.success, true);
+  assert.strictEqual(skipped.transactionCommitted, true);
+  assert.strictEqual(skipped.counts.inserted, 2);
+  assert.strictEqual(skipped.counts.conflict, 0);
+  assert.strictEqual(skipped.counts.error, 0);
+  assert.strictEqual(skipped.counts.skipped, 1);
+  assert.strictEqual(manualDs.runtimeProfiles.length, 4);
+
+  // 8. DB guards: current_database mismatch, missing schemas, missing INSERT, UPDATE/DELETE privilege.
+  const mismatchDs = makeDataSource(makeFixtures());
+  (service as any).importerPool = mismatchDs.source;
+  mismatchDs.dbInfo.current_database = 'other_db';
+  const mismatch = await service.run('commit');
+  assert.strictEqual(mismatch.blocked, true);
+  assert.ok(mismatch.message.includes('Target database mismatch'));
+  assert.strictEqual(mismatchDs.runtimeProfiles.length, 1);
+
+  const noInsertDs = makeDataSource(makeFixtures());
+  (service as any).importerPool = noInsertDs.source;
+  noInsertDs.dbInfo.can_insert_profiles = false;
+  const noInsert = await service.run('commit');
+  assert.strictEqual(noInsert.blocked, true);
+  assert.ok(noInsert.message.includes('Missing INSERT privilege'));
+
+  const hasUpdateDs = makeDataSource(makeFixtures());
+  (service as any).importerPool = hasUpdateDs.source;
+  hasUpdateDs.dbInfo.can_update_profiles = true;
+  const hasUpdate = await service.run('commit');
+  assert.strictEqual(hasUpdate.blocked, true);
+  assert.ok(hasUpdate.message.includes('strictly insert-only role'));
+
+  const noSchemaDs = makeDataSource(makeFixtures());
+  (service as any).importerPool = noSchemaDs.source;
+  noSchemaDs.dbInfo.has_global = false;
+  const noSchema = await service.run('commit');
+  assert.strictEqual(noSchema.blocked, true);
+  assert.ok(noSchema.message.includes('both exist'));
+
+  // 8b. Client-supplied databaseName / requireDevDatabase cannot override server config.
+  const spoofed = await service.run('commit', undefined, {
+    configuredDatabaseName: 'itest_dev',
+    expectedCandidateProfiles: 3,
+  } as any);
+  assert.strictEqual(spoofed.blocked, true);
+
+  // 9. Uninitialized runtime schema blocks.
+  const emptyDs = makeDataSource(makeFixtures());
+  (service as any).importerPool = emptyDs.source;
+  emptyDs.runtimeProfiles.length = 0;
+  emptyDs.runtimeRegisters.length = 0;
+  const empty = await service.run('commit');
+  assert.strictEqual(empty.blocked, true);
+  assert.ok(empty.message.includes('migration 007'));
+
+  // 9b. Dedicated pool config: no fallback to main DB credentials, safe error when missing.
+  const poolService = new GlobalMemmapImportService();
+  delete process.env.ITEST_GLOBAL_MEMMAP_IMPORT_ENABLED;
+  assert.strictEqual(poolService.getCommitCapability().commitEnabled, false);
+  process.env.ITEST_GLOBAL_MEMMAP_IMPORT_ENABLED = 'true';
+  assert.strictEqual(poolService.getCommitCapability().commitEnabled, true);
+  delete process.env.ITEST_GLOBAL_MEMMAP_USER;
+  delete process.env.ITEST_GLOBAL_MEMMAP_PASSWORD;
+  process.env.DB_HOST = '127.0.0.1';
+  process.env.DB_PORT = '5432';
+  process.env.DB_NAME = 'itest_platform';
+  process.env.DB_USERNAME = 'itest_system_user';
+  process.env.DB_PASSWORD = 'should-never-be-used';
+  await assert.rejects(() => poolService.getImporterPool(), /ITEST_GLOBAL_MEMMAP_USER=memmap_importer/);
+  process.env.ITEST_GLOBAL_MEMMAP_USER = 'itest_system_user';
+  process.env.ITEST_GLOBAL_MEMMAP_PASSWORD = 'should-never-be-used';
+  await assert.rejects(() => poolService.getImporterPool(), /ITEST_GLOBAL_MEMMAP_USER=memmap_importer/);
+  process.env.ITEST_GLOBAL_MEMMAP_USER = 'memmap_importer';
+  delete process.env.ITEST_GLOBAL_MEMMAP_PASSWORD;
+  await assert.rejects(() => poolService.getImporterPool(), /ITEST_GLOBAL_MEMMAP_PASSWORD/);
+
+  // 10. Wrong current_user blocks commit.
+  const wrongUserDs = makeDataSource(makeFixtures());
+  wrongUserDs.dbInfo.current_user = 'itest_system_user';
+  (service as any).importerPool = wrongUserDs.source;
+  const wrongUser = await service.run('commit');
+  assert.strictEqual(wrongUser.blocked, true);
+  assert.ok(wrongUser.message.includes('current_user = memmap_importer'));
+
+  resetEnv();
+  console.log('ALL GLOBAL MEMMAP IMPORT TESTS PASSED');
+}
+
+runTests().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
