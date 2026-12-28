@@ -42,6 +42,8 @@ export interface GlobalProfilePlan {
   sku: string;
   profileHash: string | null;
   registerCount: number;
+  fwReleaseDate: string | null;
+  fwReleaseDateStatus: string | null;
   reason?: string;
 }
 
@@ -127,9 +129,9 @@ const DATA_TYPES = new Set([
   'int16', 'uint16', 'int32', 'uint32', 'float32', 'float64', 'boolean', 'string', 'hex',
 ]);
 
-const CONNECTIVITY_SHEETS: Record<GlobalConnectivity, string[]> = {
-  LoRaWAN: ['WSLRW'],
-  Sigfox: ['WSSFC'],
+const CONNECTIVITY_SOURCES: Record<GlobalConnectivity, string[]> = {
+  LoRaWAN: ['lorawan'],
+  Sigfox: ['sigfox'],
 };
 
 function text(value: unknown): string | null {
@@ -140,6 +142,53 @@ function text(value: unknown): string | null {
 
 function upperKey(value: unknown): string {
   return text(value)?.toUpperCase() || '';
+}
+
+const MONTH_ABBR = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+
+function normalizeLegacyDate(value: string): string | null {
+  const m = /^(\d{2})\/([A-Z]{3})\/(\d{4})$/.exec(value.toUpperCase());
+  if (!m) return null;
+  const month = MONTH_ABBR.indexOf(m[2]) + 1;
+  if (month < 1) return null;
+  return `${m[3]}-${String(month).padStart(2, '0')}-${m[1]}`;
+}
+
+/** Independent validation of ISO YYYY-MM-DD and short_fw against source metadata. */
+function validateReleaseDate(metadata: Record<string, unknown> | null, shortFw: string | null): {
+  date: string | null;
+  status: string;
+  fullFw: string | null;
+} {
+  const iso = text(metadata?.fw_release_date);
+  const sheetDate = text(metadata?.fw_release_date_sheet);
+  const listDate = text(metadata?.fw_release_date_list);
+  const metaFullFw = text(metadata?.fw_full_version)?.toUpperCase() || null;
+  const sourceStatus = text(metadata?.fw_release_date_status)?.toUpperCase() || null;
+  if (!iso || !sheetDate || !listDate || !metaFullFw || !sourceStatus) {
+    return { date: iso, status: 'MISSING', fullFw: metaFullFw };
+  }
+  if (sourceStatus !== 'PASS') return { date: iso, status: sourceStatus, fullFw: metaFullFw };
+
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!match) return { date: iso, status: 'INVALID', fullFw: metaFullFw };
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return { date: iso, status: 'INVALID', fullFw: metaFullFw };
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
+    return { date: iso, status: 'INVALID', fullFw: metaFullFw };
+  }
+  if (!shortFw || !/^\d+$/.test(shortFw)) return { date: iso, status: 'INVALID_SHORT_FW', fullFw: metaFullFw };
+
+  // fw_full_version = <short raw digits>F<MMDD> (e.g. short 2, 2026-11-09 -> 2F1109);
+  // full 4-digit year is preserved separately in source_metadata / fw_release_date.
+  const expectedFull = `${shortFw}F${String(month).padStart(2, '0')}${String(day).padStart(2, '0')}`;
+  const isoFields = [sheetDate, listDate].map((v) => (v === iso ? iso : normalizeLegacyDate(v)));
+  if (isoFields.some((v) => v !== iso)) return { date: iso, status: 'MISMATCH', fullFw: metaFullFw };
+  if (metaFullFw !== expectedFull) return { date: iso, status: 'MISMATCH', fullFw: metaFullFw };
+  return { date: iso, status: 'PASS', fullFw: expectedFull };
 }
 
 function normalizeDataType(value: unknown): string | null {
@@ -224,15 +273,13 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
     if (!this.importerPoolInit) {
       this.importerPoolInit = (async () => {
         const pool = new DataSource({
-          type: 'postgres',
+          ...(this.buildImporterDataSourceOptions() as any),
           host,
           port,
           username: user,
           password,
           database,
           ssl,
-          synchronize: false,
-          entities: [],
           extra: { max: 2 },
         });
         await pool.initialize();
@@ -256,6 +303,16 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
       importerUserConfigured:
         text(process.env.ITEST_GLOBAL_MEMMAP_USER) === 'memmap_importer'
         && Boolean(process.env.ITEST_GLOBAL_MEMMAP_PASSWORD),
+    };
+  }
+
+  /** Build the exact DataSource options used by the dedicated importer pool. */
+  buildImporterDataSourceOptions(): Record<string, unknown> {
+    return {
+      type: 'postgres',
+      entities: [MemmapProfileEntity, MemmapRegisterEntity],
+      synchronize: false,
+      migrationsRun: false,
     };
   }
 
@@ -306,6 +363,12 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
       if (dbGuard) return this.blockedResult(mode, snapshot, dbGuard);
       const userGuard = await this.assertImporterIdentity(source);
       if (userGuard) return this.blockedResult(mode, snapshot, userGuard);
+      if (options.expectedCandidateProfiles !== undefined && options.expectedCandidateProfiles !== snapshot.candidateProfiles) {
+        return this.blockedResult(mode, snapshot, `Snapshot changed: expected ${options.expectedCandidateProfiles} candidate profiles, found ${snapshot.candidateProfiles}`);
+      }
+      if (snapshot.candidateProfiles === 0 || snapshot.runtimeProfiles === 0) {
+        return this.blockedResult(mode, snapshot, 'Empty source or runtime snapshot; commit blocked');
+      }
     }
 
     const profiles = await source.query<SourceProfileRow[]>(`
@@ -330,7 +393,24 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
       ORDER BY source_id, version_id, sheet, sku, fw_version
     `);
 
-    const qualified = profiles.filter((p) => this.connectivityOf(p.sheet) !== undefined);
+    const unknownSource = profiles.filter((p) => this.connectivityOf(p.source_id) === undefined);
+    if (unknownSource.length > 0) {
+      const sample = unknownSource.slice(0, 5).map((p) => `${p.source_id}/${p.sheet}`).join(', ');
+      return {
+        success: false,
+        blocked: true,
+        mode,
+        transactionCommitted: false,
+        message: `Unknown source_id in candidate profiles (${unknownSource.length}): ${sample}; expected lorawan or sigfox`,
+        snapshot,
+        counts: { eligible: 0, inserted: 0, insertedRegisters: 0, skipped: 0, conflict: 0, error: unknownSource.length },
+        plans: [],
+      };
+    }
+    const qualified = profiles.filter((p) => this.connectivityOf(p.source_id) !== undefined);
+    if (qualified.length !== snapshot.candidateProfiles) {
+      return this.blockedResult(mode, snapshot, `Candidate count mismatch: snapshot ${snapshot.candidateProfiles}, qualified ${qualified.length}`);
+    }
     const [registerRows, itemCodeRows, existingProfiles] = await Promise.all([
       source.query<SourceRegisterRow[]>(`
         SELECT
@@ -410,11 +490,19 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
     const existingKeys = new Set(
       existingProfiles.map((p) => p.global_profile_key).filter((v): v is string => Boolean(v)),
     );
+    // Index full fw_version separately from short_fw: runtime memmap_profiles stores
+    // long fw_version (e.g. 7F0121) while short_fw (e.g. 7) matches source fw_version.
     const existingByIdentity = new Map<string, typeof existingProfiles[number]>();
+    const existingByShortIdentity = new Map<string, typeof existingProfiles[number]>();
     for (const p of existingProfiles) {
-      const code = upperKey(p.item_code || p.sku);
       const fw = upperKey(p.fw_version);
-      if (code && fw) existingByIdentity.set(`${code}|${fw}`, p);
+      const shortFw = upperKey(p.short_fw);
+      for (const rawCode of [p.item_code, p.sku]) {
+        const code = upperKey(rawCode);
+        if (!code) continue;
+        if (fw) existingByIdentity.set(`${code}|${fw}`, p);
+        if (shortFw) existingByShortIdentity.set(`${code}|${shortFw}`, p);
+      }
     }
 
     const plans: GlobalProfilePlan[] = [];
@@ -423,12 +511,13 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
 
     for (const profile of qualified) {
       const key = this.lineageKey(profile.source_id, profile.version_id, profile.sheet, profile.sku, profile.fw_version);
-      const connectivity = this.connectivityOf(profile.sheet)!;
+      const connectivity = this.connectivityOf(profile.source_id)!;
       const aliases = aliasesByKey.get(key) || [];
       const itemCode = text(profile.sku) || aliases[0] || '';
       const rawRegs = registersByKey.get(key) || [];
       const shortFw = text(profile.fw_version);
-      const fullFw = this.resolveFullFw(profile, aliases, itemCodeRows, shortFw);
+      const release = validateReleaseDate(profile.metadata, shortFw);
+      const fullFw = release.status === 'PASS' ? release.fullFw : this.resolveFullFw(profile, aliases, itemCodeRows, shortFw);
       const allAliases = [...new Set([itemCode, ...aliases].filter((v): v is string => Boolean(v)))];
 
       const plan: GlobalProfilePlan = {
@@ -447,17 +536,25 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
         sku: profile.sku,
         profileHash: text(profile.profile_hash),
         registerCount: rawRegs.length,
+        fwReleaseDate: release.date,
+        fwReleaseDateStatus: release.status,
       };
 
       if (seenKeys.has(key) || existingKeys.has(key)) {
         plan.status = 'skip-duplicate';
         plan.reason = 'Already imported (global_profile_key)';
+      } else if (release.status !== 'PASS') {
+        plan.status = 'error';
+        plan.reason = `Release date validation ${release.status}${release.date ? ` (${release.date})` : ''}; blocked from insert`;
       } else if (!itemCode || rawRegs.length === 0) {
         plan.status = 'error';
         plan.reason = !itemCode ? 'Missing item_code' : 'No registers in latest_registers';
       } else if (fwAliasConflicts.has(key)) {
         plan.status = 'conflict';
         plan.reason = `FW alias collision: ${fwAliasConflicts.get(key)}`;
+      } else if (existingByShortIdentity.has(`${itemCode.toUpperCase()}|${shortFw || ''}`)) {
+        plan.status = 'conflict';
+        plan.reason = 'Existing runtime profile matches item_code + short_fw; manual data protected';
       } else if (existingByIdentity.has(`${itemCode.toUpperCase()}|${fullFw || ''}`)) {
         plan.status = 'conflict';
         plan.reason = 'Existing runtime profile matches item_code + fw_version; manual data protected';
@@ -469,10 +566,10 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
             manualCollision = `Existing runtime profile matches alias ${alias} + ${fullFw}; manual data protected`;
             break;
           }
-          if (shortFw && /^\d+$/.test(shortFw)) {
-            const shortFwCollision = existingByIdentity.get(`${alias.toUpperCase()}|${shortFw.toUpperCase()}`);
+          if (shortFw) {
+            const shortFwCollision = existingByShortIdentity.get(`${alias.toUpperCase()}|${shortFw.toUpperCase()}`);
             if (shortFwCollision) {
-              manualCollision = `Existing runtime profile matches alias ${alias} + short_fw ${shortFw}; manual data protected`;
+              manualCollision = `Existing runtime profile matches alias ${alias} + short_fw ${shortFw} (existing short_fw=${shortFwCollision.short_fw}, fw_version=${shortFwCollision.fw_version}); manual data protected`;
               break;
             }
           }
@@ -512,6 +609,20 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
           plans,
         };
       }
+      // Release-date errors are never skipped: they are validation failures, not identity conflicts.
+      const dateErrors = plans.filter((p) => p.status === 'error' && p.fwReleaseDateStatus && p.fwReleaseDateStatus !== 'PASS');
+      if (dateErrors.length > 0) {
+        return {
+          success: false,
+          blocked: true,
+          mode,
+          transactionCommitted: false,
+          message: `${dateErrors.length} profiles failed release-date validation; commit blocked`,
+          snapshot,
+          counts,
+          plans,
+        };
+      }
       for (const plan of plans) {
         if (plan.status === 'conflict' || plan.status === 'error') plan.status = 'skipped-conflict';
       }
@@ -520,13 +631,17 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
       counts.error = 0;
     }
 
+    if (plans.length !== qualified.length) {
+      return this.blockedResult(mode, snapshot, `Plan count mismatch: ${plans.length} plans for ${qualified.length} qualified profiles`);
+    }
+
     if (mode === 'dry-run') {
       return {
         success: true,
         blocked: false,
         mode,
         transactionCommitted: false,
-        message: 'Dry-run preview completed; no rows written',
+        message: `Preview only (dry-run): Would insert ${counts.inserted} profiles / ${counts.insertedRegisters} registers; 0 rows actually written. Skipped ${counts.skipped}, conflict ${counts.conflict}, error ${counts.error}.`,
         snapshot,
         counts,
         plans,
@@ -558,6 +673,7 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
             fwVersion: plan.fwVersion,
             sku: plan.sku,
             longFw: plan.fwVersion,
+            dateCreate: plan.fwReleaseDate ? new Date(`${plan.fwReleaseDate}T00:00:00Z`) : null,
             shortFw: plan.shortFw,
             decCheck: true,
             hexCheck: true,
@@ -697,13 +813,19 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
   private async readSnapshot(source: DataSource): Promise<GlobalSnapshot> {
     const rows = await source.query<Array<{
       connectivity: GlobalConnectivity;
+      source_id: string;
       sheet: string;
       profiles: number;
       registers: number;
       item_codes: number;
     }>>(`
       SELECT
-        CASE WHEN UPPER(sheet) LIKE 'WSLRW%' THEN 'LoRaWAN' ELSE 'Sigfox' END AS connectivity,
+        CASE
+          WHEN LOWER(TRIM(source_id::text)) = 'lorawan' THEN 'LoRaWAN'
+          WHEN LOWER(TRIM(source_id::text)) = 'sigfox' THEN 'Sigfox'
+          ELSE 'UNKNOWN'
+        END AS connectivity,
+        source_id::text AS source_id,
         sheet,
         COUNT(*)::int AS profiles,
         SUM(register_count)::int AS registers,
@@ -713,8 +835,8 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
         AND status = 'Final'
         AND validation_status = 'PASS'
         AND register_count > 0
-      GROUP BY sheet
-      ORDER BY sheet
+      GROUP BY source_id, sheet
+      ORDER BY source_id, sheet
     `);
     let itemCodeRows = 0;
     try {
@@ -739,13 +861,16 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
     const bySheet: Record<string, number> = {};
     let loraProfiles = 0;
     let sigfoxProfiles = 0;
+    let unknownProfiles = 0;
     for (const r of rows) {
-      bySheet[r.sheet] = Number(r.profiles || 0);
+      const key = `${r.source_id}/${r.sheet}`;
+      bySheet[key] = Number(r.profiles || 0);
       if (r.connectivity === 'LoRaWAN') loraProfiles += Number(r.profiles || 0);
-      else sigfoxProfiles += Number(r.profiles || 0);
+      else if (r.connectivity === 'Sigfox') sigfoxProfiles += Number(r.profiles || 0);
+      else unknownProfiles += Number(r.profiles || 0);
     }
     return {
-      candidateProfiles: loraProfiles + sigfoxProfiles,
+      candidateProfiles: loraProfiles + sigfoxProfiles + unknownProfiles,
       loraProfiles,
       sigfoxProfiles,
       bySheet,
@@ -874,10 +999,11 @@ export class GlobalMemmapImportService implements OnModuleDestroy {
     };
   }
 
-  private connectivityOf(sheet: string): GlobalConnectivity | undefined {
-    const s = upperKey(sheet);
-    if (CONNECTIVITY_SHEETS.LoRaWAN.some((prefix) => s.startsWith(prefix))) return 'LoRaWAN';
-    if (CONNECTIVITY_SHEETS.Sigfox.some((prefix) => s.startsWith(prefix))) return 'Sigfox';
+  private connectivityOf(sourceId: string | null | undefined): GlobalConnectivity | undefined {
+    const s = text(sourceId)?.toLowerCase().trim();
+    if (!s) return undefined;
+    if (CONNECTIVITY_SOURCES.LoRaWAN.includes(s)) return 'LoRaWAN';
+    if (CONNECTIVITY_SOURCES.Sigfox.includes(s)) return 'Sigfox';
     return undefined;
   }
 
