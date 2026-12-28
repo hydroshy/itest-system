@@ -509,6 +509,7 @@ export class RdTestingAdapterController {
             itemCode: deviceMeta.itemCode,
             fwCode: deviceMeta.fwCode,
             fwVersion: deviceMeta.fwVersion,
+            longFw: deviceMeta.fwVersion,
           });
           const script = resolved.matched;
           if (!script || !script.script) {

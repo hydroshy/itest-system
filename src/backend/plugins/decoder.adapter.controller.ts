@@ -793,10 +793,13 @@ function Decode(fPort, bytes) {
   }): Promise<{ matched: DecoderScriptEntity | null; matchTier: string | null }> {
     const repo = this.getDecoderRepo();
     const itemCode = (params.itemCode || '').trim();
-    const fwVersion = (params.fwVersion || params.fwCode || '').trim();
-    const fwCode = (params.fwCode || params.fwVersion || '').trim();
+    // FW_VERSION (e.g. v6.0101) và FW_CODE (e.g. ATH) là 2 khái niệm khác nhau.
+    // Ưu tiên fwVersion, sau đó longFw; chỉ fallback sang fwCode để tương thích
+    // caller cũ truyền FW_VERSION qua tham số fwCode.
+    const fwVersion = (params.fwVersion || params.longFw || params.fwCode || '').trim();
+    const fwCode = (params.fwCode || '').trim();
     const sku = (params.sku || '').trim();
-    const longFw = (params.longFw || '').trim();
+    const longFw = (params.longFw || params.fwVersion || '').trim();
 
     // Tier 0: Direct (item_code, fw_version)
     if (itemCode && fwVersion) {

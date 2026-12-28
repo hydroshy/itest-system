@@ -1399,14 +1399,21 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     const ds = typeof this.databaseService?.getDataSourceForTable === 'function' ? this.databaseService.getDataSourceForTable('devices') : null;
     const registrations = await ds.query(`SELECT r.item_code, r.fw_code, r.fw_version, COALESCE(to_jsonb(r)->>'long_fw', r.fw_version) AS long_fw FROM system_schema.device_test_registrations r WHERE LOWER(r.dev_eui) = LOWER($1) ORDER BY r.created_at DESC LIMIT 1`, [devEui]);
     const registration = registrations[0] || {};
+    const meta = device?.metadata || {};
+    const resolvedItemCode = registration.item_code || device?.item_code || meta.itemCode || meta.item_code || undefined;
+    const resolvedFwVersion = registration.fw_version || registration.long_fw || meta.fwVersion || meta.fw_version || meta.longFw || undefined;
+    const resolvedFwCode = registration.fw_code || meta.fwCode || meta.fw_code || undefined;
+    const resolvedLongFw = registration.long_fw || registration.fw_version || meta.longFw || meta.long_fw || resolvedFwVersion;
+    const resolvedSku = meta.sku || meta.SKU || undefined;
     let decodedPayload: Record<string, any> = {};
     let decodeError: string | null = null;
     const decoder = new DecoderAdapterController(this.databaseService);
     const resolved = await decoder.resolveDecoderScript({
-      itemCode: registration.item_code || device?.item_code,
-      fwCode: registration.fw_code,
-      sku: device?.metadata?.sku,
-      longFw: registration.long_fw || registration.fw_version || device?.metadata?.longFw,
+      itemCode: resolvedItemCode,
+      fwCode: resolvedFwCode,
+      fwVersion: resolvedFwVersion,
+      sku: resolvedSku,
+      longFw: resolvedLongFw,
     });
     if (resolved.matched) {
       const result = await decoder.testDecoder({ script: resolved.matched.script, payload: rawPayload, inputFormat: 'hex', fPort: body.fPort });
@@ -1425,7 +1432,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       frequency: rawFreq,
       frequencyMhz: freqMhz,
       devEui: devEui.toLowerCase(),
-      itemCode: registration.item_code || device?.item_code, fwCode: registration.fw_code,
+      itemCode: resolvedItemCode, fwCode: resolvedFwCode,
       decodeError,
     };
     const repo = this.databaseService.getRepositoryForTable('device_packets', DevicePacketEntity);
