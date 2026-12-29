@@ -23,6 +23,18 @@ export const LEGACY_TESTING_MENU_IDS = new Set([
   'so-test-batch:main',
 ]);
 
+export const DEFAULT_DEVICE_FOLDER_ID = 'devices';
+export const DEFAULT_DEVICE_FOLDER_CARDS = [
+  'device:manage',
+  'device:devices',
+  'device-traceability:devices',
+  'rd-testing:devices',
+  'lorawan-chirpstack:devices',
+  'device-payload:main',
+];
+export const DEFAULT_DEVICE_FOLDER_PERMISSION = 'menu:folder:devices:view';
+export const DEFAULT_FOLDER_ROLES = ['SUPER_ADMIN', 'ADMIN', 'SUB_ADMIN', 'ENGINEERING', 'OPERATOR'];
+
 export const SYSTEM_MENU_ITEMS: MenuItemDto[] = [
   {
     id: 'dashboard',
@@ -279,6 +291,7 @@ export class MenuService implements OnModuleInit {
 
   async onModuleInit() {
     await this.syncMenuItemsToDatabase();
+    await this.syncMenuFoldersToDatabase();
   }
 
   /**
@@ -543,5 +556,109 @@ export class MenuService implements OnModuleInit {
     }
 
     return allItems.filter((item) => allowedIds.has(item.id));
+  }
+
+  private getFolderDataSource() {
+    return this.dbService.getDataSourceForTable('system_menu_items');
+  }
+
+  /** Seed idempotent: folder "Devices" + 6 list-device cards + view permission grants. */
+  async syncMenuFoldersToDatabase(): Promise<void> {
+    try {
+      const ds = this.getFolderDataSource();
+      if (!ds || !ds.isInitialized) return;
+      await ds.query(
+        `INSERT INTO system_schema.menu_folders (id, name, view_permission, created_at, updated_at)
+         VALUES ($1, $2, $3, NOW(), NOW()) ON CONFLICT (id) DO NOTHING`,
+        [DEFAULT_DEVICE_FOLDER_ID, 'Devices', DEFAULT_DEVICE_FOLDER_PERMISSION],
+      );
+      for (const cardId of DEFAULT_DEVICE_FOLDER_CARDS) {
+        await ds.query(
+          `INSERT INTO system_schema.menu_folder_cards (folder_id, card_id)
+           VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+          [DEFAULT_DEVICE_FOLDER_ID, cardId],
+        );
+      }
+      await ds.query(
+        `INSERT INTO system_schema.permission ("name", "description", "module", "action")
+         VALUES ($1, 'Xem folder Devices trên launcher', 'menu', 'read') ON CONFLICT ("name") DO NOTHING`,
+        [DEFAULT_DEVICE_FOLDER_PERMISSION],
+      );
+      for (const role of DEFAULT_FOLDER_ROLES) {
+        await ds.query(
+          `INSERT INTO system_schema.role_permissions (role_id, permission_id)
+           SELECT r."id", p."id" FROM system_schema."roles" r, system_schema."permission" p
+           WHERE UPPER(r."code") = UPPER($1) AND p."name" = $2
+           ON CONFLICT DO NOTHING`,
+          [role, DEFAULT_DEVICE_FOLDER_PERMISSION],
+        );
+      }
+    } catch (err: any) {
+      this.logger.warn(`Could not seed menu_folders: ${err.message}`);
+    }
+  }
+
+  async getMenuFolders(roles: string[] = []) {
+    const normalized = (roles || []).filter(Boolean).map((r) => String(r).toUpperCase());
+    const isAdmin = normalized.some((r) => ['SUPER_ADMIN', 'ADMIN', 'ADMINISTRATOR', 'SUB_ADMIN'].includes(r));
+    const ds = this.getFolderDataSource();
+    if (!ds || !ds.isInitialized) return [];
+    const rows: any[] = await ds.query(
+      `SELECT f.id, f.name, f.view_permission as "viewPermission",
+              COALESCE(ARRAY_AGG(c.card_id) FILTER (WHERE c.card_id IS NOT NULL), '{}') as "cardIds"
+       FROM system_schema.menu_folders f
+       LEFT JOIN system_schema.menu_folder_cards c ON c.folder_id = f.id
+       GROUP BY f.id, f.name, f.view_permission
+       ORDER BY f.id`,
+    );
+    if (isAdmin) return rows;
+    const permRows: any[] = await ds.query(
+      `SELECT p."name" FROM system_schema.role_permissions rp
+       JOIN system_schema."roles" r ON r."id" = rp."role_id"
+       JOIN system_schema."permission" p ON p."id" = rp."permission_id"
+       WHERE UPPER(r."code") = ANY($1)`,
+      [normalized],
+    ).catch(() => []);
+    const granted = new Set((permRows || []).map((p: any) => String(p.name).toUpperCase()));
+    return rows.filter((f) => !f.viewPermission || granted.has(String(f.viewPermission).toUpperCase()));
+  }
+
+  async createMenuFolder(body: any): Promise<string> {
+    const ds = this.getFolderDataSource();
+    const id = String(body?.id || `folder-${Date.now().toString(36)}`).trim();
+    await ds.query(
+      `INSERT INTO system_schema.menu_folders (id, name, view_permission, created_at, updated_at)
+       VALUES ($1, $2, $3, NOW(), NOW()) ON CONFLICT (id) DO NOTHING`,
+      [id, String(body?.name || id).trim(), body?.viewPermission || null],
+    );
+    if (Array.isArray(body?.cardIds)) await this.setMenuFolderCards(id, body.cardIds);
+    return id;
+  }
+
+  async updateMenuFolder(id: string, body: any): Promise<void> {
+    const ds = this.getFolderDataSource();
+    await ds.query(
+      `UPDATE system_schema.menu_folders SET name = $1, view_permission = $2, updated_at = NOW() WHERE id = $3`,
+      [body?.name, body?.viewPermission ?? null, id],
+    );
+    if (Array.isArray(body?.cardIds)) await this.setMenuFolderCards(id, body.cardIds);
+  }
+
+  async deleteMenuFolder(id: string): Promise<void> {
+    const ds = this.getFolderDataSource();
+    await ds.query(`DELETE FROM system_schema.menu_folder_cards WHERE folder_id = $1`, [id]);
+    await ds.query(`DELETE FROM system_schema.menu_folders WHERE id = $1`, [id]);
+  }
+
+  async setMenuFolderCards(id: string, cardIds: string[]): Promise<void> {
+    const ds = this.getFolderDataSource();
+    await ds.query(`DELETE FROM system_schema.menu_folder_cards WHERE folder_id = $1`, [id]);
+    for (const cardId of cardIds || []) {
+      if (!cardId) continue;
+      await ds.query(
+        `INSERT INTO system_schema.menu_folder_cards (folder_id, card_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [id, String(cardId)],
+      );
+    }
   }
 }
