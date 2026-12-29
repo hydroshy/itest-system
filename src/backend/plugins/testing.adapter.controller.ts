@@ -1543,16 +1543,15 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       await ds.query(
         `UPDATE system_schema.device_test_batch_items
          SET packets_received = COALESCE(packets_received, 0) + 1,
-             packets_since_start = COALESCE(packets_since_start, 0) + 1,
-             last_packet_at = $2,
+             updated_at = NOW(),
              comparison_result = COALESCE(comparison_result, '{}'::jsonb)
-               || jsonb_build_object('status', 'ACTIVE_RECEIVING', 'dut_packets', $3::jsonb)
+               || jsonb_build_object('status', 'ACTIVE_RECEIVING', 'dut_packets', $2::jsonb)
          WHERE LOWER(REPLACE(dev_eui, ':', '')) = $1 AND status = 'RUNNING'
            AND EXISTS (
              SELECT 1 FROM system_schema.device_test_batch_sessions s
              WHERE s.id = device_test_batch_items.session_id AND s.status = 'RUNNING'
            )`,
-        [eui, now, JSON.stringify([pkt])],
+        [eui, JSON.stringify([pkt])],
       );
     } catch (err: any) {
       this.logger.warn(`[Batch Sync] Không đồng bộ packet vào batch item: ${err?.message}`);
@@ -7740,12 +7739,11 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     await ds.query(
       `UPDATE system_schema.device_test_batch_items
        SET packets_received = COALESCE(packets_received, 0) + 1,
-           packets_since_start = COALESCE(packets_since_start, 0) + 1,
-           last_packet_at = $3,
+           updated_at = NOW(),
            comparison_result = COALESCE(comparison_result, '{}'::jsonb)
-             || jsonb_build_object('status', 'ACTIVE_RECEIVING', 'dut_packets', $4::jsonb)
+             || jsonb_build_object('status', 'ACTIVE_RECEIVING', 'dut_packets', $3::jsonb)
        WHERE batch_id = $1 AND LOWER(REPLACE(dev_eui, ':', '')) = $2 AND status = 'RUNNING'`,
-      [batchId, dutEui.toLowerCase(), now, JSON.stringify([{
+      [batchId, dutEui.toLowerCase(), JSON.stringify([{
         raw_payload: rawPayload,
         decoded_payload: decoded,
         f_port: 1,
