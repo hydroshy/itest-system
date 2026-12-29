@@ -31,7 +31,7 @@ async function testCleanupMismatch() {
         return [];
       }
       if (sql.includes('DELETE FROM system_schema.device_test_batch_items')) return [];
-      if (sql.includes('device_test_batch_sessions')) {
+      if (sql.includes('device_test_batch_sessions') && !sql.includes('NOT EXISTS')) {
         if (sql.includes('UPDATE ')) return [];
         return sessions;
       }

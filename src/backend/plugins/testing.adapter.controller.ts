@@ -6361,46 +6361,9 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         }
       }
 
-      // 5. Fallback for SO devices from devices.devices (Traceability store)
-      if (soNumber && rows.length === 0) {
-        try {
-          const busySerialsSql = `
-            SELECT bi.serial_number FROM system_schema.device_test_batch_items bi
-            JOIN system_schema.device_test_batches b ON bi.batch_id = b.id
-            WHERE b.status = 'RUNNING'
-          `;
-          const devParams: any[] = [`%${soNumber}%`];
-          let devSql = `
-            SELECT
-              d.id,
-              d.serial_number AS "serial_number",
-              d.serial_number AS "registration_code",
-              d.item_code,
-              COALESCE(d.metadata->>'fwVersion', d.metadata->>'fw_version', 'v1.0') AS "fw_version",
-              COALESCE(d.metadata->>'longFw', d.metadata->>'fwVersion', 'v1.0') AS "long_fw",
-              COALESCE(NULLIF(d.metadata->>'hwVersion', ''), NULLIF(d.metadata->>'hw_version', ''), NULLIF(d.metadata->>'HW_VER', '')) AS "hw_version",
-              COALESCE(d.dev_eui, d.network_id, '—') AS "dev_eui",
-              d.status,
-              d.so_number,
-              d.created_at
-            FROM devices.devices d
-            WHERE d.so_number ILIKE $1
-              AND d.serial_number NOT IN (${busySerialsSql})
-          `;
-          if (itemCode) {
-            devParams.push(itemCode);
-            devSql += ` AND TRIM(UPPER(d.item_code)) = TRIM(UPPER($${devParams.length}))`;
-          }
-          devSql += ` ORDER BY d.created_at DESC LIMIT ${limit}`;
-          const devRows = await ds.query(devSql, devParams);
-          if (Array.isArray(devRows) && devRows.length > 0) {
-            rows = devRows;
-          }
-        } catch (traceabilityErr: any) {
-          this.logger.debug(`Could not query devices.devices for soNumber: ${traceabilityErr.message}`);
-        }
-      }
-
+      // KHÔNG fallback sang devices.devices (traceability store): Device Register Test Batch
+      // chỉ hiển thị thiết bị có đăng ký test hợp lệ (v_list_device_testing /
+      // device_test_registrations). Traceability giữ nguyên, không đụng dữ liệu.
       const mapped = rows.map((r: any) => ({
         id: r.id,
         serialNumber: r.serial_number,
@@ -6914,7 +6877,12 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       const items = await this.queryBatchTransaction(
         manager,
         `SELECT * FROM system_schema.device_test_batch_items
-         WHERE batch_id = $1 AND (session_id = $2 OR session_id IS NULL) ORDER BY serial_number ASC`,
+         WHERE batch_id = $1
+           AND (session_id = $2 OR (session_id IS NULL AND NOT EXISTS (
+             SELECT 1 FROM system_schema.device_test_batch_sessions s
+             WHERE s.batch_id = $1 AND s.status = 'RUNNING' AND s.id <> $2
+           )))
+         ORDER BY serial_number ASC`,
         [id, sessionId],
       ).catch(() => []);
 
@@ -7113,7 +7081,11 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       if (sessionId) {
         await this.queryBatchTransaction(manager,
           `DELETE FROM system_schema.device_test_batch_items
-           WHERE batch_id = $1 AND (session_id = $2 OR session_id IS NULL)`,
+           WHERE batch_id = $1
+             AND (session_id = $2 OR (session_id IS NULL AND NOT EXISTS (
+               SELECT 1 FROM system_schema.device_test_batch_sessions s
+               WHERE s.batch_id = $1 AND s.status = 'RUNNING' AND s.id <> $2
+             )))`,
           [id, sessionId],
         ).catch(() => undefined);
       }

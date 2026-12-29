@@ -1043,7 +1043,7 @@ async function runTests() {
         }
         return [];
       }
-      if (sql.includes('device_test_batch_sessions')) {
+      if (/FROM\s+system_schema\.device_test_batch_sessions/i.test(sql) && !sql.includes('NOT EXISTS')) {
         if (sql.includes('INSERT INTO')) return [];
         if (sql.includes('UPDATE ')) {
           cleanupSessions.filter(s => s.id === params[0]).forEach(s => { s.status = 'COMPLETED'; });
@@ -1054,7 +1054,8 @@ async function runTests() {
       if (sql.includes('v_list_device_testing')) return cleanupRegistrations;
       if (sql.includes('device_test_batch_items')) {
         if (sql.includes('DELETE FROM')) {
-          const removed = cleanupItems.filter(i => i.batch_id === params[0] && i.session_id === params[1]);
+          const otherRunning = cleanupSessions?.some((s: any) => s.status === 'RUNNING' && s.batch_id === params[0] && s.id !== params[1]);
+          const removed = cleanupItems.filter(i => i.batch_id === params[0] && (i.session_id === params[1] || (!i.session_id && !otherRunning)));
           removed.forEach(i => cleanupItems.splice(cleanupItems.indexOf(i), 1));
           return [];
         }
