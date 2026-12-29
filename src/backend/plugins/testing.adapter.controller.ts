@@ -1509,11 +1509,54 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       rawPayload, decodedPayload, rfInfo, ...rfInfo,
     });
 
+    // Phản hồi packet thật (từ ChirpStack webhook) vào device_test_batch_items đang chạy
+    // để UI Device Test Batch thấy DUT ngay và completeTestBatch tổng kết được.
+    // Simulated uplink tự UPDATE trong emitSimulatedBatchUplink nên bỏ qua ở đây (tránh đếm đôi).
+    if (!internalSimulated) {
+      await this.syncIncomingPacketToRunningBatchItems(devEui, packet, decodedPayload);
+    }
+
     if (body.rxInfo) {
       await this.recordGatewayUplinkStats(body.rxInfo, rawPayload);
     }
 
     return { success: true, data: { id: packet.id, decodeError, decodedPayload } };
+  }
+
+  private async syncIncomingPacketToRunningBatchItems(devEui: string, packet: any, decodedPayload: any) {
+    try {
+      const ds = typeof this.databaseService?.getDataSourceForTable === 'function'
+        ? this.databaseService.getDataSourceForTable('devices') : null;
+      if (!ds?.query) return;
+      const eui = String(devEui || '').replace(/[^a-fA-F0-9]/g, '').toLowerCase();
+      if (!eui) return;
+      const now = new Date();
+      const pkt = {
+        raw_payload: packet?.raw_payload || '',
+        decoded_payload: decodedPayload || {},
+        f_port: packet?.f_port ?? null,
+        f_cnt: packet?.f_cnt ?? null,
+        rssi: packet?.rssi ?? null,
+        snr: packet?.snr ?? null,
+        created_at: now.toISOString(),
+      };
+      await ds.query(
+        `UPDATE system_schema.device_test_batch_items
+         SET packets_received = COALESCE(packets_received, 0) + 1,
+             packets_since_start = COALESCE(packets_since_start, 0) + 1,
+             last_packet_at = $2,
+             comparison_result = COALESCE(comparison_result, '{}'::jsonb)
+               || jsonb_build_object('status', 'ACTIVE_RECEIVING', 'dut_packets', $3::jsonb)
+         WHERE LOWER(REPLACE(dev_eui, ':', '')) = $1 AND status = 'RUNNING'
+           AND EXISTS (
+             SELECT 1 FROM system_schema.device_test_batch_sessions s
+             WHERE s.id = device_test_batch_items.session_id AND s.status = 'RUNNING'
+           )`,
+        [eui, now, JSON.stringify([pkt])],
+      );
+    } catch (err: any) {
+      this.logger.warn(`[Batch Sync] Không đồng bộ packet vào batch item: ${err?.message}`);
+    }
   }
 
   private async recordGatewayUplinkStats(rxInfoInput: any, rawPayload: string) {
