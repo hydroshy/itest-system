@@ -2616,10 +2616,12 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         const rssi = Math.round(baseRssi + (Math.random() * 4 - 2));
         const snr = parseFloat((baseSnr + (Math.random() * 2 - 1)).toFixed(1));
 
+        const rawFreq = body.rfInfo?.frequency ?? 868100000;
+        const freqMhz = rawFreq > 10000 ? rawFreq / 1000000 : rawFreq;
         const rfInfo = {
           rssi,
           snr,
-          frequency: body.rfInfo?.frequency ?? 868100000,
+          frequency: freqMhz,
           gatewayId: body.rfInfo?.gatewayId ?? 'gw-sim-01',
         };
 
