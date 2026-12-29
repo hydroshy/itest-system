@@ -1648,7 +1648,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           deviceId: targetDeviceId,
           packet: saved,
         });
-        this.realtimeService?.publishPluginLifecycle('testing:packet_received', {
+        this.realtimeService?.publishPluginLifecycle('testing:packet:received', {
           packet: saved,
           deviceId: targetDeviceId,
         });
@@ -2579,9 +2579,28 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       const burstCount = Math.max(1, Math.min(body.burstCount || 1, 50));
       const packetsGenerated: any[] = [];
       let currentFCnt = typeof body.fCnt === 'number' ? body.fCnt : 1;
+      const deviceMeta: any = device?.metadata || {};
+      const decoder = new DecoderAdapterController(this.databaseService);
+      const resolved = await decoder.resolveDecoderScript({
+        itemCode: body.itemCode || device?.item_code || deviceMeta.itemCode || deviceMeta.item_code,
+        fwCode: deviceMeta.fwCode || deviceMeta.fw_code,
+        fwVersion: deviceMeta.fwVersion || deviceMeta.fw_version || body.fwVersion,
+        sku: deviceMeta.sku,
+        longFw: deviceMeta.longFw || deviceMeta.long_fw,
+      });
 
       for (let i = 0; i < burstCount; i++) {
         const rawPayload = body.payloadHex || '01020304';
+        let decodedPayload: Record<string, any> = body.decodedPayload || {};
+        if (!body.decodedPayload && resolved.matched?.script) {
+          const decoded = await decoder.testDecoder({
+            script: resolved.matched.script,
+            payload: rawPayload,
+            inputFormat: 'hex',
+            fPort: body.fPort ?? 1,
+          });
+          if (decoded.success) decodedPayload = decoded.data || {};
+        }
         const baseRssi = body.rfInfo?.rssi ?? -75;
         const baseSnr = body.rfInfo?.snr ?? 9;
         const rssi = Math.round(baseRssi + (Math.random() * 4 - 2));
@@ -2600,7 +2619,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           f_port: body.fPort ?? 1,
           f_cnt: currentFCnt++,
           raw_payload: rawPayload,
-          decoded_payload: body.decodedPayload || {},
+          decoded_payload: decodedPayload,
           rf_info: rfInfo,
         });
 
@@ -2628,7 +2647,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           },
         });
 
-        this.realtimeService?.publishPluginLifecycle('testing:packet_received', {
+        this.realtimeService?.publishPluginLifecycle('testing:packet:received', {
           packetId: savedPacket.id,
           deviceId: device?.id,
           networkId: devEui,
