@@ -1368,6 +1368,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     @Body() body: any,
     @Headers('x-testing-webhook-token') token?: string,
     @Query('event') event?: string,
+    internalSimulated = false,
   ) {
     const rawDevEui = body?.deviceInfo?.devEui || body?.devEUI || body?.devEui || 'unknown';
     this.logger.log(
@@ -1375,7 +1376,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     );
 
     const secret = process.env.TESTING_CHIRPSTACK_WEBHOOK_TOKEN;
-    if (!secret || token !== secret) {
+    if (!internalSimulated && (!secret || token !== secret)) {
       this.logger.warn(
         `⛔ [ChirpStack Webhook] Từ chối request do token không khớp! Header nhận: '${token ? '***' : '(trống)'}', yêu cầu: '${secret ? '(đã cấu hình)' : '(chưa cấu hình)'}'`,
       );
@@ -1405,22 +1406,29 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     const resolvedFwCode = registration.fw_code || meta.fwCode || meta.fw_code || undefined;
     const resolvedLongFw = registration.long_fw || registration.fw_version || meta.longFw || meta.long_fw || resolvedFwVersion;
     const resolvedSku = meta.sku || meta.SKU || undefined;
-    let decodedPayload: Record<string, any> = {};
+    let decodedPayload: Record<string, any> = internalSimulated && body.decodedPayload ? body.decodedPayload : {};
     let decodeError: string | null = null;
-    const decoder = new DecoderAdapterController(this.databaseService);
-    const resolved = await decoder.resolveDecoderScript({
-      itemCode: resolvedItemCode,
-      fwCode: resolvedFwCode,
-      fwVersion: resolvedFwVersion,
-      sku: resolvedSku,
-      longFw: resolvedLongFw,
-    });
-    if (resolved.matched) {
-      const result = await decoder.testDecoder({ script: resolved.matched.script, payload: rawPayload, inputFormat: 'hex', fPort: body.fPort });
-      decodedPayload = result.success ? result.data : {};
-      if (!result.success) decodeError = result.errors.join('; ');
-    } else {
-      decodeError = 'No active decoder matched';
+    let resolved: Awaited<ReturnType<DecoderAdapterController['resolveDecoderScript']>> = { matched: null, matchTier: null };
+    if (!(internalSimulated && body.decodedPayload)) {
+    try {
+      const decoder = new DecoderAdapterController(this.databaseService);
+      resolved = await decoder.resolveDecoderScript({
+        itemCode: resolvedItemCode,
+        fwCode: resolvedFwCode,
+        fwVersion: resolvedFwVersion,
+        sku: resolvedSku,
+        longFw: resolvedLongFw,
+      });
+      if (resolved.matched) {
+        const result = await decoder.testDecoder({ script: resolved.matched.script, payload: rawPayload, inputFormat: 'hex', fPort: body.fPort });
+        decodedPayload = result.success ? result.data : {};
+        if (!result.success) decodeError = result.errors.join('; ');
+      } else {
+        decodeError = 'No active decoder matched';
+      }
+    } catch (err: any) {
+      decodeError = err?.message || 'Decoder lookup failed';
+    }
     }
     const rx = body.rxInfo?.[0] || {};
     const numberOrNull = (value: any) => value !== undefined && value !== null && Number.isFinite(Number(value)) ? Number(value) : null;
@@ -1505,7 +1513,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       await this.recordGatewayUplinkStats(body.rxInfo, rawPayload);
     }
 
-    return { success: true, data: { id: packet.id, decodeError } };
+    return { success: true, data: { id: packet.id, decodeError, decodedPayload } };
   }
 
   private async recordGatewayUplinkStats(rxInfoInput: any, rawPayload: string) {
@@ -2579,108 +2587,59 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       const burstCount = Math.max(1, Math.min(body.burstCount || 1, 50));
       const packetsGenerated: any[] = [];
       let currentFCnt = typeof body.fCnt === 'number' ? body.fCnt : 1;
-      const deviceMeta: any = device?.metadata || {};
-      let resolved: Awaited<ReturnType<DecoderAdapterController['resolveDecoderScript']>> = { matched: null, matchTier: null };
-      let decoder: DecoderAdapterController | null = null;
-      try {
-        decoder = new DecoderAdapterController(this.databaseService);
-        resolved = await decoder.resolveDecoderScript({
-          itemCode: body.itemCode || device?.item_code || deviceMeta.itemCode || deviceMeta.item_code,
-          fwCode: deviceMeta.fwCode || deviceMeta.fw_code,
-          fwVersion: deviceMeta.fwVersion || deviceMeta.fw_version,
-          sku: deviceMeta.sku,
-          longFw: deviceMeta.longFw || deviceMeta.long_fw,
-        });
-      } catch (err: any) {
-        this.logger.warn(`[Simulation] Decoder lookup skipped: ${err?.message}`);
-      }
 
       for (let i = 0; i < burstCount; i++) {
         const rawPayload = body.payloadHex || '01020304';
-        let decodedPayload: Record<string, any> = body.decodedPayload || {};
-        if (!body.decodedPayload && resolved.matched?.script && decoder) {
-          try {
-            const decoded = await decoder.testDecoder({
-              script: resolved.matched.script,
-              payload: rawPayload,
-              inputFormat: 'hex',
-              fPort: body.fPort ?? 1,
-            });
-            if (decoded.success) decodedPayload = decoded.data || {};
-          } catch (err: any) {
-            this.logger.warn(`[Simulation] Decoder execution skipped: ${err?.message}`);
-          }
-        }
         const baseRssi = body.rfInfo?.rssi ?? -75;
         const baseSnr = body.rfInfo?.snr ?? 9;
         const rssi = Math.round(baseRssi + (Math.random() * 4 - 2));
         const snr = parseFloat((baseSnr + (Math.random() * 2 - 1)).toFixed(1));
-
         const rawFreq = body.rfInfo?.frequency ?? 868100000;
         const freqMhz = rawFreq > 10000 ? rawFreq / 1000000 : rawFreq;
-        const rfInfo = {
-          rssi,
-          snr,
-          frequency: freqMhz,
-          gatewayId: body.rfInfo?.gatewayId ?? 'gw-sim-01',
-        };
 
-        const packetEntity = packetRepo.create({
-          device_id: device?.id || null,
-          packet_type: body.packetType || 'UNCONFIRMED_DATA_UP',
-          f_port: body.fPort ?? 1,
-          f_cnt: currentFCnt++,
-          raw_payload: rawPayload,
-          decoded_payload: decodedPayload,
-          rf_info: rfInfo,
-        });
-
-        const savedPacket = await packetRepo.save(packetEntity);
-
-        // Update device last seen
-        if (device) {
-          device.metadata = { ...device.metadata, last_seen_at: new Date().toISOString() };
-          device.status = 'testing';
-          await deviceRepo.save(device);
+        // Simulated uplink đi qua chung ChirpStack ingestion path để decode đúng plugin decoder,
+        // lưu devices.device_packets và đẩy realtime testing:packet:received cho Device Payload/Simulation.
+        const pktFCnt = currentFCnt++;
+        const ingest = await this.ingestChirpstackUplink({
+          devEui,
+          data: Buffer.from(rawPayload, 'hex').toString('base64'),
+          fPort: body.fPort ?? 1,
+          fCnt: pktFCnt,
+          ...(body.decodedPayload ? { decodedPayload: body.decodedPayload } : {}),
+          rxInfo: [{ rssi, snr, frequency: freqMhz * 1000000, ...(body.rfInfo?.gatewayId ? { gatewayId: body.rfInfo.gatewayId } : {}) }],
+        }, undefined, 'up', true);
+        let decodedPayload: Record<string, any> = ingest?.data?.decodedPayload || {};
+        if (Object.keys(decodedPayload).length === 0) {
+          // Fallback khi ingestion không trả decoded (vd mock/legacy), vẫn resolve đúng plugin decoder.
+          try {
+            const deviceMeta: any = device?.metadata || {};
+            const dec = new DecoderAdapterController(this.databaseService);
+            const r = await dec.resolveDecoderScript({
+              itemCode: body.itemCode || device?.item_code || deviceMeta.itemCode || deviceMeta.item_code,
+              fwCode: deviceMeta.fwCode || deviceMeta.fw_code,
+              fwVersion: deviceMeta.fwVersion || deviceMeta.fw_version,
+              sku: deviceMeta.sku,
+              longFw: deviceMeta.longFw || deviceMeta.long_fw,
+            });
+            if (r.matched?.script) {
+              const out = await dec.testDecoder({ script: r.matched.script, payload: rawPayload, inputFormat: 'hex', fPort: body.fPort ?? 1 });
+              if (out.success) decodedPayload = out.data || {};
+            }
+          } catch {}
         }
-
-        // Realtime publish
-        this.realtimeService?.publishTelemetry({
-          deviceId: device?.id,
-          payload: {
-            networkId: devEui,
-            serialNumber: device?.serial_number || body.serialNumber,
-            fPort: savedPacket.f_port,
-            fCnt: savedPacket.f_cnt,
-            rawPayload: savedPacket.raw_payload,
-            decodedPayload: savedPacket.decoded_payload,
-            rfInfo: savedPacket.rf_info,
-            timestamp: savedPacket.created_at,
-          },
-        });
-
-        this.realtimeService?.publishPluginLifecycle('testing:packet:received', {
-          packetId: savedPacket.id,
-          deviceId: device?.id,
-          networkId: devEui,
-          serialNumber: device?.serial_number,
-          rawPayload: savedPacket.raw_payload,
-          decodedPayload: savedPacket.decoded_payload,
-          rfInfo: savedPacket.rf_info,
-          timestamp: savedPacket.created_at,
-        });
-
-        packetsGenerated.push({
-          id: savedPacket.id,
-          deviceId: savedPacket.device_id,
-          packetType: savedPacket.packet_type,
-          fPort: savedPacket.f_port,
-          fCnt: savedPacket.f_cnt,
-          rawPayload: savedPacket.raw_payload,
-          decodedPayload: savedPacket.decoded_payload,
-          rfInfo: savedPacket.rf_info,
-          createdAt: savedPacket.created_at,
-        });
+        if (ingest?.data?.id) {
+          packetsGenerated.push({
+            id: ingest.data.id,
+            deviceId: device?.id || null,
+            packetType: 'uplink',
+            fPort: body.fPort ?? 1,
+            fCnt: pktFCnt,
+            rawPayload,
+            decodedPayload,
+            rfInfo: { rssi, snr, frequency: freqMhz },
+            createdAt: new Date().toISOString(),
+          });
+        }
       }
 
       const simulationResult = {
