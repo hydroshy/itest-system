@@ -1,0 +1,132 @@
+/**
+ * ITEST-BATCH-COMPLETE-20261229: sau Confirm Completion + reload,
+ * batch/item đã hoàn tất không còn trong danh sách thao tác, lịch sử vẫn giữ lại.
+ * Kịch bản: 3 serialization, 1 item thuộc session + 2 item legacy session_id IS NULL
+ * (cả 3 đều có registration -> sau complete không được hiện lại ở available-devices).
+ */
+import 'reflect-metadata';
+import * as assert from 'assert';
+import { TestingAdapterController } from '../src/backend/plugins/testing.adapter.controller';
+
+async function run() {
+  const batchId = 'batch-my8e6car-3i20';
+  const sessionId = 'sess-my8e6car-3i20';
+  const serials = ['LRLSV26000362', 'LRLSV26000348', 'LRLSV26000360'];
+  const euis = ['AABBCCDDEEFF0001', 'AABBCCDDEEFF0002', 'AABBCCDDEEFF0003'];
+  const soNumber = 'SO/2026/01957';
+
+  const sessions: any[] = [{
+    id: sessionId, batch_id: batchId, created_by: 'Production001',
+    status: 'RUNNING', started_at: new Date(Date.now() - 1000), verdict: 'PENDING',
+  }];
+  const items: any[] = [
+    { id: 'item-1', batch_id: batchId, session_id: sessionId, device_test_registration_id: 'reg-1', serial_number: serials[0], dev_eui: euis[0], status: 'RUNNING' },
+    { id: 'item-2', batch_id: batchId, session_id: null, device_test_registration_id: 'reg-2', serial_number: serials[1], dev_eui: euis[1], status: 'RUNNING' },
+    { id: 'item-3', batch_id: batchId, session_id: null, device_test_registration_id: 'reg-3', serial_number: serials[2], dev_eui: euis[2], status: 'RUNNING' },
+  ];
+  const registrations: any[] = serials.map((sn, i) => ({
+    id: `reg-${i + 1}`, serial_number: sn, dev_eui: euis[i], created_by: 'other_user',
+    so_number: soNumber, item_code: 'WSLRW-LSV-01-RN', fw_version: '7F0829',
+  }));
+  // Thiết bị cùng SO/ITEM_CODE nhưng CHƯA test (không có item trong batch này) phải được giữ lại.
+  const untestedSerial = 'LRLSV26000399';
+  registrations.push({
+    id: 'reg-untested', serial_number: untestedSerial, dev_eui: 'AABBCCDDEEFF0099',
+    created_by: 'other_user', so_number: soNumber, item_code: 'WSLRW-LSV-01-RN', fw_version: '7F0829',
+  });
+  const historyWrites: string[] = [];
+  const sessionResultHistory: string[] = [];
+  const traceWrites: string[] = [];
+
+  const ds: any = {
+    transaction: async (work: any) => work(ds),
+    query: async (sql: string, params: any[] = []) => {
+      if (/DELETE\s+FROM\s+system_schema\.device_test_registrations/i.test(sql)) {
+        const ids = Array.isArray(params[0]) ? params[0] : [];
+        const euiList = Array.isArray(params[1]) ? params[1] : [];
+        const serialList = Array.isArray(params[2]) ? params[2] : [];
+        for (let i = registrations.length - 1; i >= 0; i--) {
+          const r = registrations[i];
+          if (ids.includes(r.id) || euiList.includes(r.dev_eui.toLowerCase()) || serialList.includes(r.serial_number.toLowerCase())) {
+            registrations.splice(i, 1);
+          }
+        }
+        return [];
+      }
+      if (sql.includes('DELETE FROM system_schema.device_test_batch_items')) {
+        const sessionParam = params[1] || null;
+        const includeNull = sql.includes('OR session_id IS NULL');
+        for (let i = items.length - 1; i >= 0; i--) {
+          if (items[i].batch_id === params[0] && (items[i].session_id === sessionParam || (includeNull && items[i].session_id === null))) items.splice(i, 1);
+        }
+        return [];
+      }
+      if (sql.includes('SELECT * FROM system_schema.device_test_batches')) {
+        return [{ id: batchId, batch_code: 'BATCH-MY8E6CAR-3I20', created_by: 'Production001', status: 'RUNNING', started_at: new Date(Date.now() - 1000), item_code: 'WSLRW-LSV-01-RN' }];
+      }
+      if (sql.includes('device_test_batch_sessions')) {
+        if (sql.includes('UPDATE ')) {
+          historyWrites.push(sql);
+          if (sql.includes('result = $4::jsonb') && typeof params[3] === 'string') sessionResultHistory.push(params[3]);
+          sessions.filter((s) => s.id === params[0]).forEach((s) => { s.status = 'COMPLETED'; });
+          return [];
+        }
+        return sessions.filter((s) => {
+          if (sql.includes("status = 'RUNNING'") && s.status !== 'RUNNING') return false;
+          return true;
+        });
+      }
+      if (sql.includes('SELECT * FROM system_schema.device_test_batch_items')) {
+        const sessionParam = params[1] || null;
+        const includeNull = sql.includes('OR session_id IS NULL') && !sql.includes('$3::boolean');
+        return items.filter((i) => i.batch_id === params[0] && (i.session_id === sessionParam || (includeNull && i.session_id === null)));
+      }
+      if (sql.includes('UPDATE system_schema.device_test_batch_items')) return [];
+      if (sql.includes('UPDATE system_schema.device_test_batches')) return [];
+      if (sql.includes('SELECT r.id, r.so_id') && sql.includes('device_test_registrations')) return [{ id: 'reg-1', created_by: 'other_user', so_number: soNumber }];
+      if (sql.includes('traceability_manager.traceability_device')) {
+        traceWrites.push(sql);
+        return [{ id: 'trace-1' }];
+      }
+      if (sql.includes('FROM system_schema.so_test_batches')) return [{ so_number: soNumber }];
+      if (sql.includes('device_packets')) return [];
+      if (sql.includes('v_list_device_testing')) return registrations;
+      if (sql.includes('v_device_test_batches') || sql.includes('FROM system_schema.device_test_batches b')) {
+        return [{ id: batchId, batch_code: 'BATCH-MY8E6CAR-3I20', status: sessions.every(s => s.status !== 'RUNNING') ? 'COMPLETED' : 'RUNNING', created_by: 'Production001' }];
+      }
+      if (sql.includes('FROM system_schema.device_test_batch_sessions s')) {
+        // getRunningTestBatch: case-insensitive match on username
+        return sessions.filter((s) => s.status === 'RUNNING' && s.created_by.toLowerCase() === String(params[0] || '').toLowerCase());
+      }
+      return [];
+    },
+  };
+
+  const controller = new TestingAdapterController({ getDataSourceForTable: () => ds, getRepositoryForTable: () => ({}) } as any, {} as any);
+  process.env.TESTING_CHIRPSTACK_WEBHOOK_TOKEN = 'test-token';
+
+  const res = await controller.completeTestBatch(batchId, { user: { username: 'production001' } }, { classifications: {
+    'item-1': 'PASS', 'item-2': 'PASS', 'item-3': 'PASS',
+  } });
+  assert.strictEqual(res.success, true);
+  assert.ok(historyWrites.some((q) => q.includes("status = 'COMPLETED'") && q.includes('result')), 'session.result must be written');
+  assert.ok(sessionResultHistory.some((raw) => JSON.parse(raw)?.items?.length === 3), 'session.result must retain all 3 completed items');
+  assert.ok(traceWrites.length > 0, 'traceability history must be written');
+  assert.strictEqual(items.length, 0, 'All completed items (including NULL-session) must be removed from active items');
+
+  // Reload: available-devices must not show the 3 completed OFF devices,
+  // but must keep the untested device of the same SO/ITEM_CODE.
+  const avail = await controller.getAvailableDevicesForBatch({ soNumber }, { user: { username: 'production001' } });
+  const remainingSerials = (avail.data || []).map((d: any) => d.serialNumber);
+  for (const sn of serials) {
+    assert.ok(!remainingSerials.includes(sn), `Completed device ${sn} must not reappear in available-devices after reload`);
+  }
+  assert.ok(remainingSerials.includes(untestedSerial), 'Untested device must remain in available-devices');
+  const batches = await controller.getTestBatches({}, { user: { username: 'production001' } });
+  assert.strictEqual(batches.data[0]?.status, 'COMPLETED', 'Completed batch must not stay RUNNING in /test-batches list');
+  const running = await controller.getRunningTestBatch({ user: { username: 'production001' } });
+  assert.deepStrictEqual(running.data, [], 'Completed batch must not appear in /running even with case-mismatched username');
+  console.log('✓ Completed 3 OFF devices cleared from operation lists; history preserved');
+}
+
+run().catch((err) => { console.error(err); process.exitCode = 1; });

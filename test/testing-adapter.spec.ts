@@ -1058,7 +1058,7 @@ async function runTests() {
           removed.forEach(i => cleanupItems.splice(cleanupItems.indexOf(i), 1));
           return [];
         }
-        return cleanupItems.filter(i => i.batch_id === params[0] && (i.session_id === params[1] || (!i.session_id && params[2])));
+        return cleanupItems.filter(i => i.batch_id === params[0] && (i.session_id === params[1] || !i.session_id));
       }
       if (sql.includes('SELECT r.id, r.so_id') && sql.includes('device_test_registrations')) return [cleanupRegistration];
       if (sql.includes('device_test_registrations')) return cleanupRegistrations;

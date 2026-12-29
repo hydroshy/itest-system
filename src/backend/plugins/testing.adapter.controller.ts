@@ -6869,7 +6869,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
        FROM system_schema.device_test_batches b
        LEFT JOIN system_schema.so_test_batches sotb ON b.id = sotb.batch_id
        JOIN system_schema.device_test_batch_sessions s
-         ON s.batch_id = b.id AND s.created_by = $1 AND s.status = 'RUNNING'
+         ON s.batch_id = b.id AND LOWER(s.created_by) = LOWER($1) AND s.status = 'RUNNING'
        ORDER BY s.started_at DESC`,
       [username],
     );
@@ -6914,8 +6914,8 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       const items = await this.queryBatchTransaction(
         manager,
         `SELECT * FROM system_schema.device_test_batch_items
-         WHERE batch_id = $1 AND (session_id = $2 OR ($3::boolean AND session_id IS NULL)) ORDER BY serial_number ASC`,
-        [id, sessionId, !session.created_by],
+         WHERE batch_id = $1 AND (session_id = $2 OR session_id IS NULL) ORDER BY serial_number ASC`,
+        [id, sessionId],
       ).catch(() => []);
 
       const criteria = await this.resolveBatchCriteria(batch, manager);
@@ -7113,8 +7113,8 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       if (sessionId) {
         await this.queryBatchTransaction(manager,
           `DELETE FROM system_schema.device_test_batch_items
-           WHERE batch_id = $1 AND (session_id = $2 OR ($3::boolean AND session_id IS NULL))`,
-          [id, sessionId, !session.created_by],
+           WHERE batch_id = $1 AND (session_id = $2 OR session_id IS NULL)`,
+          [id, sessionId],
         ).catch(() => undefined);
       }
       await this.cleanupCompletedDeviceRegistrations(manager, id, batch, items, username);
