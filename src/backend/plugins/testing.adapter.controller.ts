@@ -7070,8 +7070,9 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       // lịch sử đăng ký (device_test_registrations) và item của session/user khác.
       if (sessionId) {
         await this.queryBatchTransaction(manager,
-          `DELETE FROM system_schema.device_test_batch_items WHERE batch_id = $1 AND session_id = $2`,
-          [id, sessionId],
+          `DELETE FROM system_schema.device_test_batch_items
+           WHERE batch_id = $1 AND (session_id = $2 OR ($3::boolean AND session_id IS NULL))`,
+          [id, sessionId, !session.created_by],
         ).catch(() => undefined);
       }
       await this.cleanupCompletedDeviceRegistrations(manager, id, batch, items, username);
@@ -7644,11 +7645,9 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       }
     }
 
-    // Khi chạy simulation mà không có ChirpStack uplink thật (không cấu hình server,
-    // hoặc DUT đánh dấu simulated), phát 1 uplink mô phỏng đi chung ingestion path
-    // để decode đúng plugin decoder, lưu devices.device_packets và tổng kết batch.
-    const simulateUplink = !server?.apiUrl || !server?.apiToken || device?.simulated === true || device?.simulated === 'true';
-    if (simulateUplink && /^[0-9a-fA-F]{16}$/.test(dutEui)) {
+    // Luôn thử phát uplink mô phỏng khi chạy simulation; emitSimulatedBatchUplink
+    // tự bỏ qua nếu đã có packet thật từ startedAt. Webhook ngoài vẫn giữ xác thực token.
+    if (/^[0-9a-fA-F]{16}$/.test(dutEui)) {
       await this.emitSimulatedBatchUplink(id, device, dutEui, blocks, startedAt);
     }
   }
