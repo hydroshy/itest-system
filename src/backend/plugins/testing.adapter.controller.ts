@@ -2580,26 +2580,36 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       const packetsGenerated: any[] = [];
       let currentFCnt = typeof body.fCnt === 'number' ? body.fCnt : 1;
       const deviceMeta: any = device?.metadata || {};
-      const decoder = new DecoderAdapterController(this.databaseService);
-      const resolved = await decoder.resolveDecoderScript({
-        itemCode: body.itemCode || device?.item_code || deviceMeta.itemCode || deviceMeta.item_code,
-        fwCode: deviceMeta.fwCode || deviceMeta.fw_code,
-        fwVersion: deviceMeta.fwVersion || deviceMeta.fw_version || body.fwVersion,
-        sku: deviceMeta.sku,
-        longFw: deviceMeta.longFw || deviceMeta.long_fw,
-      });
+      let resolved: Awaited<ReturnType<DecoderAdapterController['resolveDecoderScript']>> = { matched: null, matchTier: null };
+      let decoder: DecoderAdapterController | null = null;
+      try {
+        decoder = new DecoderAdapterController(this.databaseService);
+        resolved = await decoder.resolveDecoderScript({
+          itemCode: body.itemCode || device?.item_code || deviceMeta.itemCode || deviceMeta.item_code,
+          fwCode: deviceMeta.fwCode || deviceMeta.fw_code,
+          fwVersion: deviceMeta.fwVersion || deviceMeta.fw_version,
+          sku: deviceMeta.sku,
+          longFw: deviceMeta.longFw || deviceMeta.long_fw,
+        });
+      } catch (err: any) {
+        this.logger.warn(`[Simulation] Decoder lookup skipped: ${err?.message}`);
+      }
 
       for (let i = 0; i < burstCount; i++) {
         const rawPayload = body.payloadHex || '01020304';
         let decodedPayload: Record<string, any> = body.decodedPayload || {};
-        if (!body.decodedPayload && resolved.matched?.script) {
-          const decoded = await decoder.testDecoder({
-            script: resolved.matched.script,
-            payload: rawPayload,
-            inputFormat: 'hex',
-            fPort: body.fPort ?? 1,
-          });
-          if (decoded.success) decodedPayload = decoded.data || {};
+        if (!body.decodedPayload && resolved.matched?.script && decoder) {
+          try {
+            const decoded = await decoder.testDecoder({
+              script: resolved.matched.script,
+              payload: rawPayload,
+              inputFormat: 'hex',
+              fPort: body.fPort ?? 1,
+            });
+            if (decoded.success) decodedPayload = decoded.data || {};
+          } catch (err: any) {
+            this.logger.warn(`[Simulation] Decoder execution skipped: ${err?.message}`);
+          }
         }
         const baseRssi = body.rfInfo?.rssi ?? -75;
         const baseSnr = body.rfInfo?.snr ?? 9;
