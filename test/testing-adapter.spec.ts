@@ -1029,6 +1029,20 @@ async function runTests() {
       if (sql.includes('SELECT * FROM system_schema.device_test_batches') || sql.includes('FROM system_schema.device_test_batches WHERE id = $1')) {
         return [{ id: cleanupBatchId, batch_code: 'BATCH-CLEANUP-001', created_by: 'test-user', status: 'RUNNING', started_at: new Date(Date.now() - 1000), item_code: 'LR-SENSOR-TEMP-V1' }];
       }
+      if (/DELETE\s+FROM\s+system_schema\.device_test_registrations/i.test(sql)) {
+        const ids = Array.isArray(params[0]) ? params[0] : [params[0]];
+        const euis = Array.isArray(params[1]) ? params[1] : [];
+        const serials = Array.isArray(params[2]) ? params[2] : [];
+        for (let idx = cleanupRegistrations.length - 1; idx >= 0; idx--) {
+          const r = cleanupRegistrations[idx];
+          const normEui = String(r.dev_eui || '').toLowerCase().replace(/:/g, '');
+          const normSerial = String(r.serial_number || '').trim().toLowerCase();
+          if (ids.includes(r.id) || euis.includes(normEui) || serials.includes(normSerial)) {
+            cleanupRegistrations.splice(idx, 1);
+          }
+        }
+        return [];
+      }
       if (sql.includes('device_test_batch_sessions')) {
         if (sql.includes('INSERT INTO')) return [];
         if (sql.includes('UPDATE ')) {
@@ -1047,19 +1061,6 @@ async function runTests() {
         return cleanupItems.filter(i => i.batch_id === params[0] && (i.session_id === params[1] || (!i.session_id && params[2])));
       }
       if (sql.includes('SELECT r.id, r.so_id') && sql.includes('device_test_registrations')) return [cleanupRegistration];
-      if (/DELETE\s+FROM\s+system_schema\.device_test_registrations/i.test(sql)) {
-        const ids = Array.isArray(params[0]) ? params[0] : [params[0]];
-        const user = String(params[1] || '').toLowerCase();
-        const so = params[2] ? String(params[2]).toUpperCase() : null;
-        for (let idx = cleanupRegistrations.length - 1; idx >= 0; idx--) {
-          const r = cleanupRegistrations[idx];
-          if (ids.includes(r.id) && (!user || String(r.created_by).toLowerCase() === user)
-              && (!so || !r.so_number || String(r.so_number).toUpperCase() === so)) {
-            cleanupRegistrations.splice(idx, 1);
-          }
-        }
-        return [];
-      }
       if (sql.includes('device_test_registrations')) return cleanupRegistrations;
       if (sql.includes('device_packets')) return [];
       if (sql.includes('traceability_manager.traceability_device')) return [{ id: 'trace-cleanup-1' }];
@@ -1084,11 +1085,11 @@ async function runTests() {
   if (!regDelete) {
     throw new Error('completeTestBatch must delete completed DUT from source device_test_registrations');
   }
-  if (!regDelete.includes('LOWER(created_by) = LOWER(')) {
-    throw new Error('Registration delete must be owner-scoped');
+  if (!regDelete.includes('LOWER(REPLACE(COALESCE(r.dev_eui') || !regDelete.includes('LOWER(TRIM(COALESCE(r.serial_number')) {
+    throw new Error('Registration delete must be scoped by batch item id / dev_eui / serial_number');
   }
-  if (!regDelete.includes('so_number')) {
-    throw new Error('Registration delete must be SO-scoped');
+  if (!regDelete.includes('NOT EXISTS')) {
+    throw new Error('Registration delete must preserve registrations used by other RUNNING batches');
   }
   if (cleanupRegistrations.some(r => r.id === 'reg-cleanup-001')) {
     throw new Error('Completed DUT registration must be removed from the source list');

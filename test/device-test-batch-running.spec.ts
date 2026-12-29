@@ -363,17 +363,17 @@ if (sql.includes("status 'RUNNING' LIMIT 1")) return [];
   );
   assert(hasTraceabilityInsert, 'Must push completed test results to traceability_manager.traceability_device');
 
-  // Completed DUTs are removed from the source list (v_list_device_testing /
-  // device_test_registrations) with a scoped delete: only this batch's registration,
-  // owned by the session user and within its SO. Traceability history is preserved.
+  // Completed DUTs are removed from device_test_registrations by the identities of
+  // this batch's items (id / dev_eui / serial_number), regardless of created_by/SO
+  // mismatch; registrations still used by another RUNNING batch are preserved.
   const scopedDelete = completionQueries.find(q => /DELETE\s+FROM\s+system_schema\.device_test_registrations/i.test(q));
   assert.ok(scopedDelete, 'Must delete completed DUT from device_test_registrations source list');
-  assert.ok(scopedDelete.includes('LOWER(created_by) = LOWER('), 'Delete must be owner-scoped');
-  assert.ok(scopedDelete.includes('so_number'), 'Delete must be SO-scoped');
+  assert.ok(scopedDelete.includes("LOWER(REPLACE(COALESCE(r.dev_eui"), 'Delete must match by dev_eui');
+  assert.ok(scopedDelete.includes("LOWER(TRIM(COALESCE(r.serial_number"), 'Delete must match by serial_number');
+  assert.ok(scopedDelete.includes('NOT EXISTS'), 'Delete must preserve registrations of other RUNNING batches');
   const deleteParams = completionDeletes[0] || [];
-  assert.deepStrictEqual(deleteParams[0], ['reg-finish-1'], 'Only this batch item registration may be deleted');
-  assert.strictEqual(String(deleteParams[1]).toLowerCase(), 'alice', 'Delete must target the session owner');
-  assert.strictEqual(String(deleteParams[2]), 'SO/2026/001', 'Delete must stay within the batch SO');
+  assert.deepStrictEqual(deleteParams[0], ['reg-finish-1'], 'Only this batch item registration id may be deleted');
+  assert.ok(Array.isArray(deleteParams[1]) && Array.isArray(deleteParams[2]), 'Delete must pass dev_eui and serial_number lists');
 
   // --- TEST: Mixed batch (1 PASS + 1 FAIL) => batch DONE/COMPLETED, item verdicts per device ---
   const mixedItems: any[] = [

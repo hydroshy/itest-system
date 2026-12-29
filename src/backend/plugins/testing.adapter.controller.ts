@@ -1401,11 +1401,11 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     const registrations = await ds.query(`SELECT r.item_code, r.fw_code, r.fw_version, COALESCE(to_jsonb(r)->>'long_fw', r.fw_version) AS long_fw FROM system_schema.device_test_registrations r WHERE LOWER(r.dev_eui) = LOWER($1) ORDER BY r.created_at DESC LIMIT 1`, [devEui]);
     const registration = registrations[0] || {};
     const meta = device?.metadata || {};
-    const resolvedItemCode = registration.item_code || device?.item_code || meta.itemCode || meta.item_code || undefined;
-    const resolvedFwVersion = registration.fw_version || registration.long_fw || meta.fwVersion || meta.fw_version || meta.longFw || undefined;
-    const resolvedFwCode = registration.fw_code || meta.fwCode || meta.fw_code || undefined;
-    const resolvedLongFw = registration.long_fw || registration.fw_version || meta.longFw || meta.long_fw || resolvedFwVersion;
-    const resolvedSku = meta.sku || meta.SKU || undefined;
+    const resolvedItemCode = registration.item_code || device?.item_code || body?.itemCode || body?.item_code || meta.itemCode || meta.item_code || undefined;
+    const resolvedFwVersion = registration.fw_version || registration.long_fw || body?.fwVersion || body?.fw_version || body?.longFw || meta.fwVersion || meta.fw_version || meta.longFw || undefined;
+    const resolvedFwCode = registration.fw_code || body?.fwCode || body?.fw_code || meta.fwCode || meta.fw_code || undefined;
+    const resolvedLongFw = registration.long_fw || registration.fw_version || body?.longFw || body?.long_fw || meta.longFw || meta.long_fw || resolvedFwVersion;
+    const resolvedSku = body?.sku || meta.sku || meta.SKU || undefined;
     let decodedPayload: Record<string, any> = internalSimulated && body.decodedPayload ? body.decodedPayload : {};
     let decodeError: string | null = null;
     let resolved: Awaited<ReturnType<DecoderAdapterController['resolveDecoderScript']>> = { matched: null, matchTier: null };
@@ -6779,27 +6779,39 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     const registrationIds = (items || [])
       .map((i: any) => i.device_test_registration_id || i.registration_id)
       .filter(Boolean);
-    if (!registrationIds.length) return;
+    const devEuis = (items || [])
+      .map((i: any) => String(i.dev_eui || '').replace(/[^0-9a-f]/gi, '').toLowerCase())
+      .filter(Boolean);
+    const serials = (items || [])
+      .map((i: any) => String(i.serial_number || '').trim().toLowerCase())
+      .filter(Boolean);
+    if (!registrationIds.length && !devEuis.length && !serials.length) return;
 
-    let soNumber = batch?.so_number || batch?.metadata?.soNumber || null;
-    if (!soNumber) {
-      try {
-        const rows = await this.queryBatchTransaction(manager,
-          `SELECT so_number FROM system_schema.so_test_batches WHERE batch_id = $1 LIMIT 1`,
-          [batchId],
-        ).catch(() => []);
-        soNumber = rows?.[0]?.so_number || null;
-      } catch {}
-    }
-
-    // Chỉ xoá đúng registration của DUT đã test, thuộc user đang chạy session và
-    // cùng SO. Traceability_device (kết quả đo) không bị đụng vào.
+    // Chỉ xoá đúng registration của DUT thuộc batch/session vừa complete (theo id,
+    // dev_eui hoặc serial_number), không phụ thuộc created_by/so_number có khớp hay không.
+    // Không đụng registration còn đang được dùng bởi session/batch RUNNING khác,
+    // và không đụng devices.devices (catalog thiết bị thật) hay traceability_device.
     await this.queryBatchTransaction(manager, `
-      DELETE FROM system_schema.device_test_registrations
-      WHERE id = ANY($1)
-        AND LOWER(created_by) = LOWER($2)
-        AND ($3::text IS NULL OR UPPER(COALESCE(so_number, '')) = UPPER($3))
-    `, [registrationIds, username, soNumber]).catch(() => undefined);
+      DELETE FROM system_schema.device_test_registrations r
+      WHERE (
+          r.id = ANY($1)
+          OR LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', '')) = ANY($2)
+          OR LOWER(TRIM(COALESCE(r.serial_number, ''))) = ANY($3)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM system_schema.device_test_batch_items bi
+          JOIN system_schema.device_test_batch_sessions s
+            ON s.id = bi.session_id AND s.status = 'RUNNING'
+          JOIN system_schema.device_test_batches b
+            ON b.id = bi.batch_id AND b.status = 'RUNNING'
+          WHERE bi.batch_id <> $4
+            AND (
+              bi.device_test_registration_id = r.id
+              OR LOWER(REPLACE(COALESCE(bi.dev_eui, ''), ':', '')) = LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', ''))
+              OR LOWER(TRIM(COALESCE(bi.serial_number, ''))) = LOWER(TRIM(COALESCE(r.serial_number, '')))
+            )
+        )
+    `, [registrationIds, devEuis, serials, batchId]).catch(() => undefined);
   }
 
   @Get(['api/plugins/testing/test-batches/running', 'api/v1/plugins/testing/test-batches/running'])
@@ -7631,6 +7643,76 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         await executeDownlink();
       }
     }
+
+    // Khi chạy simulation mà không có ChirpStack uplink thật (không cấu hình server,
+    // hoặc DUT đánh dấu simulated), phát 1 uplink mô phỏng đi chung ingestion path
+    // để decode đúng plugin decoder, lưu devices.device_packets và tổng kết batch.
+    const simulateUplink = !server?.apiUrl || !server?.apiToken || device?.simulated === true || device?.simulated === 'true';
+    if (simulateUplink && /^[0-9a-fA-F]{16}$/.test(dutEui)) {
+      await this.emitSimulatedBatchUplink(id, device, dutEui, blocks, startedAt);
+    }
+  }
+
+  private async emitSimulatedBatchUplink(
+    batchId: string,
+    device: any,
+    dutEui: string,
+    blocks: any[],
+    startedAt?: string,
+  ) {
+    const ds = typeof this.databaseService?.getDataSourceForTable === 'function' ? this.databaseService.getDataSourceForTable('devices') : null;
+    if (!ds?.query) return;
+
+    // Nếu đã có uplink thật trong lúc chạy batch thì không sinh thêm gói mô phỏng.
+    try {
+      const since = startedAt ? new Date(startedAt).toISOString() : new Date(Date.now() - 60000).toISOString();
+      const realRows = await ds.query(
+        `SELECT raw_payload, decoded_payload, f_port, f_cnt, rssi, snr, created_at
+         FROM devices.device_packets
+         WHERE LOWER(REPLACE(dev_eui, ':', '')) = $1 AND created_at >= $2::timestamptz
+         ORDER BY created_at ASC`,
+        [dutEui.toLowerCase(), since],
+      ).catch(() => []);
+      if (Array.isArray(realRows) && realRows.length > 0) return;
+    } catch {}
+
+    const profilePayload = device?.payloadHex || device?.simulationProfile?.payloadHex || device?.metadata?.payloadHex
+      || blocks.find((b: any) => b.payloadHex)?.payloadHex || '01020304';
+    const rawPayload = String(profilePayload).trim().replace(/\s+/g, '');
+    if (!/^[0-9a-fA-F]+$/.test(rawPayload)) return;
+
+    const ingested = await this.ingestChirpstackUplink({
+      devEui: dutEui,
+      data: Buffer.from(rawPayload, 'hex').toString('base64'),
+      fPort: 1,
+      fCnt: 1,
+      itemCode: device?.itemCode || device?.item_code || undefined,
+      fwVersion: device?.fwVersion || device?.fw_version || undefined,
+      fwCode: device?.fwCode || device?.fw_code || undefined,
+      longFw: device?.longFw || device?.long_fw || undefined,
+      rxInfo: [{ rssi: -65, snr: 8 }],
+    }, undefined, 'up', true);
+
+    const decoded = ingested?.data?.decodedPayload || {};
+    const now = new Date();
+    await ds.query(
+      `UPDATE system_schema.device_test_batch_items
+       SET packets_received = COALESCE(packets_received, 0) + 1,
+           packets_since_start = COALESCE(packets_since_start, 0) + 1,
+           last_packet_at = $3,
+           comparison_result = COALESCE(comparison_result, '{}'::jsonb)
+             || jsonb_build_object('status', 'ACTIVE_RECEIVING', 'dut_packets', $4::jsonb)
+       WHERE batch_id = $1 AND LOWER(REPLACE(dev_eui, ':', '')) = $2 AND status = 'RUNNING'`,
+      [batchId, dutEui.toLowerCase(), now, JSON.stringify([{
+        raw_payload: rawPayload,
+        decoded_payload: decoded,
+        f_port: 1,
+        f_cnt: 1,
+        rssi: -65,
+        snr: 8,
+        created_at: now.toISOString(),
+      }])],
+    ).catch(() => undefined);
   }
 
   @Post(['api/plugins/testing/test-batches/:id/start', 'api/v1/plugins/testing/test-batches/:id/start'])
