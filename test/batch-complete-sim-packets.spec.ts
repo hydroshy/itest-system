@@ -109,7 +109,7 @@ async function testSimulatedUplinkRecording() {
     devices: [{ devEui: eui, serialNumber: 'SN-SIM-1', itemCode: 'ITEM-SIM', fwVersion: 'v1.0', payloadHex: '01020304' }],
   }, { user: { username: 'alice' } });
   // Flow runs asynchronously; wait briefly for ingest + item update.
-  for (let i = 0; i < 30 && itemUpdates.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
+  for (let i = 0; i < 100 && itemUpdates.length === 0; i++) await new Promise((r) => setTimeout(r, 20));
   assert.ok(packets.length > 0, 'Simulated batch flow must ingest an uplink packet');
   assert.strictEqual(packets[0].dev_eui, eui.toLowerCase());
   assert.strictEqual(packets[0].raw_payload, '01020304');

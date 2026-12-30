@@ -3849,6 +3849,91 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     return [];
   }
 
+  /**
+   * PRESSURE_REF_1/2/3: average PRESSURE thật của 3 gói PPS_REF trong từng cửa sổ đo
+   * (windowId PRESSURE_REF_1/2/3; mặc định 90-270s, 330-510s, 570-750s tính từ
+   * session.started_at). Không dùng outputVar mô phỏng, không đổi đơn vị/ngưỡng,
+   * không suy diễn khi thiếu gói/cửa sổ.
+   */
+  private async resolvePressureRefValuesFromWindows(options: {
+    manager?: any;
+    refPackets?: any[];
+    refEui?: string;
+    startedAt?: string | Date;
+    criteria?: any;
+  }): Promise<Record<string, number>> {
+    const canonicalWindows = [
+      { key: 'PRESSURE_REF_1', start: 90, end: 270 },
+      { key: 'PRESSURE_REF_2', start: 330, end: 510 },
+      { key: 'PRESSURE_REF_3', start: 570, end: 750 },
+    ];
+    const configured: any[] = (options.criteria?.measurement_windows || options.criteria?.measurementWindows || [])
+      .filter((w: any) => String(w?.targetDevice || w?.device_target || w?.deviceTarget || '').toUpperCase() === 'PPS_REF'
+        && String(w?.metric || w?.field || '').toUpperCase() === 'PRESSURE'
+        && /^PRESSURE_REF_[123]$/i.test(String(w?.windowId || w?.window_id || '').trim()));
+    const windows = canonicalWindows.map((def) => {
+      const cfg = configured.find((w) => String(w.windowId || w.window_id).trim().toUpperCase() === def.key);
+      const start = cfg?.start_seconds ?? cfg?.startSeconds ?? cfg?.start_time ?? def.start;
+      const duration = cfg?.duration_seconds ?? cfg?.durationSeconds ?? cfg?.duration ?? (def.end - def.start);
+      return { key: def.key, start: Number(start), end: Number(start) + Number(duration) };
+    });
+
+    let refPackets = options.refPackets;
+    if (!refPackets && options.manager?.query && options.refEui) {
+      refPackets = await this.loadBatchItemPackets(options.manager, { dev_eui: options.refEui }, { started_at: options.startedAt });
+    }
+    if (!Array.isArray(refPackets) || refPackets.length === 0 || !options.startedAt) return {};
+
+    const startedMs = new Date(options.startedAt).getTime();
+    if (!Number.isFinite(startedMs)) return {};
+    const result: Record<string, number> = {};
+    for (const win of windows) {
+      if (!Number.isFinite(win.start) || !Number.isFinite(win.end)) continue;
+      const winStart = startedMs + win.start * 1000;
+      const winEnd = startedMs + win.end * 1000;
+      const vals: number[] = [];
+      for (const p of refPackets) {
+        const ts = new Date(p?.created_at || p?.createdAt).getTime();
+        if (!Number.isFinite(ts) || ts < winStart || ts > winEnd) continue;
+        const dec = p?.decoded_payload || p?.decodedPayload || {};
+        const entry = Object.entries(dec).find(([k]) => k.toUpperCase() === 'PRESSURE');
+        if (entry && entry[1] !== null && entry[1] !== undefined && Number.isFinite(Number(entry[1]))) {
+          vals.push(Number(entry[1]));
+        }
+      }
+      if (vals.length > 0) result[win.key] = +(vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(6);
+    }
+    return result;
+  }
+
+  private mergeCompletedSessionResult(existing: any, items: any[], simulationVars: Record<string, any>) {
+    const savedItems: any[] = Array.isArray(existing?.items) ? existing.items : [];
+    const byKey = new Map<string, any>();
+    for (const it of savedItems) {
+      if (it?.serial_number || it?.id || it?.dev_eui) {
+        byKey.set(String(it.serial_number || it.id || it.dev_eui).toLowerCase(), it);
+      }
+    }
+    for (const it of items || []) {
+      const key = String(it?.serial_number || it?.id || it?.dev_eui || '').toLowerCase();
+      const prev = key ? byKey.get(key) : null;
+      // Giữ verdict/traceability của bản ghi hoàn tất đầu tiên, không ghi đè bằng [].
+      if (prev && (prev.verdict === 'PASS' || prev.verdict === 'FAIL' || prev.status === 'PASS' || prev.status === 'FAIL')) {
+        byKey.set(key, { ...it, ...prev, comparison_result: prev.comparison_result || it.comparison_result });
+      } else if (key) {
+        byKey.set(key, it);
+      }
+    }
+    const mergedItems = savedItems.length > 0 ? Array.from(byKey.values()) : (items || []);
+    const passed = mergedItems.filter((i: any) => i.verdict === 'PASS' || i.status === 'PASS').length;
+    const failed = mergedItems.filter((i: any) => i.verdict === 'FAIL' || i.status === 'FAIL').length;
+    return JSON.stringify({
+      items: mergedItems,
+      simulationVars: { ...(existing?.simulationVars || {}), ...(simulationVars || {}) },
+      summary: { totalDevices: mergedItems.length, passedDevices: passed, failedDevices: failed },
+    });
+  }
+
   private async evaluateBatchItem(item: any, criteria: any, packets: any[], extras: any = {}) {
 
     const configuredRules = (criteria?.functionRules?.length || 0) + (criteria?.rules?.length || 0)
@@ -3876,6 +3961,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         allowNoPackets: extras.allowNoPackets === true,
         referencePackets: extras.referencePackets || [],
         multiReferencePackets: extras.multiReferencePackets || {},
+        pressureRefValues: extras.pressureRefValues || {},
       },
       criteria,
     } as any);
@@ -4374,6 +4460,31 @@ export class TestingAdapterController implements OnApplicationBootstrap {
 
             return null;
           };
+
+          const pressureRefValues: Record<string, any> = (target as any)?.pressureRefValues || {};
+          if (fnName === 'CHECKVALUE' && /^PRESSURE_REF_([1-3])$/i.test(String(paramKey || '').trim())) {
+            const key = String(paramKey).trim().toUpperCase();
+            const hasValue = Object.prototype.hasOwnProperty.call(pressureRefValues, key)
+              && pressureRefValues[key] !== null && pressureRefValues[key] !== undefined && pressureRefValues[key] !== '';
+            const v = hasValue ? Number(pressureRefValues[key]) : NaN;
+            const pass = hasValue && Number.isFinite(v) && v >= lowThreshold && v <= highThreshold;
+            ruleResults.push({
+              rule: `CHECKVALUE_${key}`,
+              functionName: 'CHECKVALUE',
+              parameter: key,
+              source: 'PPS_REF_PRESSURE_WINDOW',
+              passed: pass,
+              expected: `${lowThreshold} <= ${key} <= ${highThreshold}`,
+              actual: hasValue ? v : `MISSING_${key}`,
+              missingRef: !hasValue,
+              message: !hasValue
+                ? `Hàm CHECKVALUE: Thiếu mốc đo PPS_REF PRESSURE cho '${key}' (không suy diễn giá trị)`
+                : pass
+                  ? `Hàm CHECKVALUE: '${key}' = ${v} nằm trong khoảng [${lowThreshold}, ${highThreshold}]`
+                  : `Hàm CHECKVALUE: '${key}' = ${v} nằm ngoài ngưỡng [${lowThreshold}, ${highThreshold}]`,
+            });
+            continue;
+          }
 
           if (fnName === 'CHECKVALUE') {
             let pass = sortedPackets.length > 0;
@@ -6887,6 +6998,12 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       ).catch(() => []);
 
       const criteria = await this.resolveBatchCriteria(batch, manager);
+      const pressureRefValues = await this.resolvePressureRefValuesFromWindows({
+        manager,
+        refEui: items[0]?.reference_dev_eui,
+        startedAt: session.started_at || batch.started_at,
+        criteria,
+      });
       let allPass = true;
       const finished = new Date();
       for (const item of items) {
@@ -6899,6 +7016,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
             dev_eui: item.reference_dev_eui,
           }, packetBatch),
           allowNoPackets: true,
+          pressureRefValues,
         });
         item.rule_results = evaluation.ruleResults;
         item.failed_rules = evaluation.failedRules;
@@ -6972,6 +7090,11 @@ export class TestingAdapterController implements OnApplicationBootstrap {
             sessionId: sessionId || null,
             batchId: batch.id,
             itemVerdict,
+            passed: itemVerdict === 'PASS' ? 1 : 0,
+            failed: itemVerdict === 'FAIL' ? 1 : 0,
+            passedRules: (item.rule_results || item.comparison_result?.rule_results || []).filter((r: any) => r.passed).length,
+            failedRules: (item.failed_rules || item.comparison_result?.failed_rules || []).length,
+            pressureRefValues,
             comparisonResult: item.comparison_result,
             dutPackets: item.comparison_result?.dut_packets || [],
             referencePackets: item.comparison_result?.reference_packets || [],
@@ -7073,7 +7196,10 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       const finalVerdict = 'DONE';
       const started = session.started_at ? new Date(session.started_at).getTime() : Date.now();
       const elapsed = Math.max(0, Math.floor((Date.now() - started) / 1000));
-      if (sessionId) await manager.query(`UPDATE system_schema.device_test_batch_sessions SET status = 'COMPLETED', verdict = $2, finished_at = $3, result = $4::jsonb WHERE id = $1`, [sessionId, finalVerdict, finished, JSON.stringify({ items, simulationVars: Object.fromEntries(items.map(item => [item.dev_eui, item.simulation_vars || {}])) })]);
+      if (sessionId) {
+        const simVars = Object.fromEntries(items.map(item => [item.dev_eui, item.simulation_vars || {}]));
+        await manager.query(`UPDATE system_schema.device_test_batch_sessions SET status = 'COMPLETED', verdict = $2, finished_at = $3, result = $4::jsonb WHERE id = $1`, [sessionId, finalVerdict, finished, this.mergeCompletedSessionResult(session.result, items, simVars)]);
+      }
       // Kết quả đã được lưu vào session.result và traceability_device; chỉ remove các
       // bản ghi thiết bị đang-active của đúng session/batch này khỏi registry
       // (device_test_batch_items) để device không còn bị coi là đang test. Giữ nguyên
@@ -8106,15 +8232,18 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           }
 
           const liveCriteria = await this.resolveBatchCriteria(batch, ds);
+          const livePressureRefValues = await this.resolvePressureRefValuesFromWindows({ refPackets, startedAt: statusBase, criteria: liveCriteria });
           const liveEvaluation = await this.evaluateBatchItem(item, liveCriteria, dutPackets, {
             referencePackets: refPackets,
             multiReferencePackets: referenceDevices.length ? { [item.reference_serial_number || item.reference_dev_eui || 'reference']: refPackets } : {},
+            pressureRefValues: livePressureRefValues,
           });
 
           comparison = {
             dut_packets: dutTimeline,
             reference_packets: packetTimeline(refPackets),
             reference_devices: referenceDevices,
+            pressure_ref_values: livePressureRefValues,
             status: item.verdict === 'FAIL' ? 'FLOW_FAILED' : (packetsCount > 0 ? 'ACTIVE_RECEIVING' : 'AWAITING_UPLINK'),
             ...(item.verdict === 'FAIL' ? { flow_error: item.comparison_result?.flow_error } : {}),
             packets_since_start: packetsCount,
@@ -8217,12 +8346,21 @@ export class TestingAdapterController implements OnApplicationBootstrap {
 
         if (remainingSeconds === 0) {
           const criteria = await this.resolveBatchCriteria(batch, ds);
+          const pressureRefValues = await this.resolvePressureRefValuesFromWindows({
+            manager: ds,
+            refEui: items[0]?.reference_dev_eui,
+            startedAt: statusBase,
+            criteria,
+          });
           let allPass = true;
           const finished = new Date();
           for (const item of items) {
             const comp = item.comparison_result || {};
             const packets = await this.loadBatchItemPackets(ds, item, { ...batch, started_at: statusBase });
-            const evaluation = await this.evaluateBatchItem(item, criteria, packets, { allowNoPackets: true });
+            const evaluation = await this.evaluateBatchItem(item, criteria, packets, {
+              allowNoPackets: true,
+              pressureRefValues,
+            });
             const isPass = evaluation.verdict === 'PASS';
             if (!isPass) allPass = false;
             const itemVerdict = isPass ? 'PASS' : 'FAIL';
@@ -8299,6 +8437,11 @@ export class TestingAdapterController implements OnApplicationBootstrap {
                 serial_number: item.serial_number,
                 dev_eui: item.dev_eui,
                 verdict: itemVerdict,
+                passed: itemVerdict === 'PASS' ? 1 : 0,
+                failed: itemVerdict === 'FAIL' ? 1 : 0,
+                passedRules: (item.rule_results || comp.rule_results || []).filter((r: any) => r.passed).length,
+                failedRules: (item.failed_rules || comp.failed_rules || []).length,
+                pressureRefValues,
                 autocheck_result: {
                   verdict: itemVerdict,
                   is_pass: isPass,
@@ -8401,7 +8544,10 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           }
 
           const finalVerdict = 'DONE';
-          if (sessionId) await this.queryBatchTransaction(ds, `UPDATE system_schema.device_test_batch_sessions SET status = 'COMPLETED', verdict = $2, finished_at = $3, result = $4::jsonb WHERE id = $1`, [sessionId, finalVerdict, finished, JSON.stringify({ items, simulationVars: Object.fromEntries(items.map(item => [item.dev_eui, item.simulation_vars || {}])) })]);
+          if (sessionId) {
+            const simVars = Object.fromEntries(items.map(item => [item.dev_eui, item.simulation_vars || {}]));
+            await this.queryBatchTransaction(ds, `UPDATE system_schema.device_test_batch_sessions SET status = 'COMPLETED', verdict = $2, finished_at = $3, result = $4::jsonb WHERE id = $1`, [sessionId, finalVerdict, finished, this.mergeCompletedSessionResult(session.result, items, simVars)]);
+          }
           await this.cleanupCompletedDeviceRegistrations(ds, id, batch, items, username);
           await this.queryBatchTransaction(ds, `DELETE FROM system_schema.device_test_batch_items WHERE batch_id = $1 AND session_id = $2`, [id, sessionId]).catch(() => undefined);
           await this.finalizeBatchIfIdle(ds, id, finished);
