@@ -3873,8 +3873,11 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         && /^PRESSURE_REF_[123]$/i.test(String(w?.windowId || w?.window_id || '').trim()));
     const windows = canonicalWindows.map((def) => {
       const cfg = configured.find((w) => String(w.windowId || w.window_id).trim().toUpperCase() === def.key);
-      const start = cfg?.start_seconds ?? cfg?.startSeconds ?? cfg?.start_time ?? def.start;
-      const duration = cfg?.duration_seconds ?? cfg?.durationSeconds ?? cfg?.duration ?? (def.end - def.start);
+      const start = cfg?.start_offset_sec ?? cfg?.startOffsetSec ?? cfg?.start_seconds ?? cfg?.startSeconds ?? cfg?.start_time ?? def.start;
+      const end = cfg?.end_offset_sec ?? cfg?.endOffsetSec;
+      const duration = end !== undefined && end !== null
+        ? Number(end) - Number(start)
+        : (cfg?.duration_seconds ?? cfg?.durationSeconds ?? cfg?.duration ?? (def.end - def.start));
       return { key: def.key, start: Number(start), end: Number(start) + Number(duration) };
     });
 
