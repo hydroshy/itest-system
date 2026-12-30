@@ -3849,16 +3849,90 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     return [];
   }
 
+  /** Chọn đúng PPS_REF DevEUI của TỪNG item từ reference_devices_data (không lấy items[0], không trộn DUT). */
+  private resolvePpsRefEuiForItem(item: any, batch?: any): string | null {
+    const refs = Array.isArray(item?.reference_devices_data) ? item.reference_devices_data
+      : (Array.isArray(item?.referenceDevicesData) ? item.referenceDevicesData : []);
+    for (const ref of refs) {
+      const name = String(ref?.referenceName || ref?.reference_name || ref?.name || '').toUpperCase();
+      const eui = String(ref?.devEui || ref?.dev_eui || '').replace(/[^a-fA-F0-9]/g, '').toUpperCase();
+      if (name.includes('PPS_REF') && /^[0-9A-F]{16}$/.test(eui)) return eui.toLowerCase();
+    }
+    // Fallback cho cấu hình chỉ có 1 reference_dev_eui trên item (không lấy item khác).
+    const ownRef = String(item?.reference_dev_eui || item?.referenceDevEui || '')
+      .replace(/[^a-fA-F0-9]/g, '').toUpperCase();
+    if (/^[0-9A-F]{16}$/.test(ownRef)) return ownRef.toLowerCase();
+    const batchRefs = Array.isArray(batch?.reference_devices) ? batch.reference_devices : [];
+    for (const ref of batchRefs) {
+      const name = String(ref?.referenceName || ref?.reference_name || ref?.name || '').toUpperCase();
+      const eui = String(ref?.devEui || ref?.dev_eui || '').replace(/[^a-fA-F0-9]/g, '').toUpperCase();
+      if (name.includes('PPS_REF') && /^[0-9A-F]{16}$/.test(eui)) return eui.toLowerCase();
+    }
+    return null;
+  }
+
+  /**
+   * Tính 3 cửa sổ PRESSURE_REF_1/2/3 từ batch.simulation_flow: cộng dồn delaySeconds
+   * giữa start_measurement / stop_measurement của PPS_REF + PRESSURE. Trả null nếu
+   * không có flow đủ cửa sổ để giữ fallback cấu hình cũ.
+   */
+  private deriveWindowsFromSimulationFlow(batch?: any): Array<{ key: string; start: number; end: number }> | null {
+    const blocks: any[] = Array.isArray(batch?.simulation_flow) ? batch.simulation_flow
+      : (typeof batch?.simulation_flow === 'string' ? this.safeParseJsonArray(batch.simulation_flow) : []);
+    if (!blocks.length) return null;
+    const active = new Map<string, number>();
+    const windows: Array<{ key: string; start: number; end: number }> = [];
+    let elapsed = 0;
+    for (const b of blocks) {
+      const type = String(b?.functionType || b?.function_type || '').toLowerCase();
+      if (type === 'delay' || type === 'wait') {
+        elapsed += Number(b?.delaySeconds ?? b?.delay_seconds ?? 0);
+        continue;
+      }
+      if (type === 'wait_until_offset') {
+        elapsed = Math.max(elapsed, Number(b?.offsetSeconds ?? b?.offset_seconds ?? b?.startOffsetSeconds ?? 0));
+        continue;
+      }
+      const target = String(b?.targetDevice || b?.target || '').toUpperCase();
+      const metric = String(b?.metric || b?.field || '').toUpperCase();
+      const winId = String(b?.windowId || b?.window_id || '').trim().toUpperCase();
+      if (!/^PRESSURE_REF_[123]$/.test(winId)) continue;
+      if (target && target !== 'PPS_REF' && !target.includes('PPS_REF')) continue;
+      if (metric && metric !== 'PRESSURE') continue;
+      if (type === 'start_measurement') {
+        active.set(winId, elapsed);
+      } else if (type === 'stop_measurement' && active.has(winId)) {
+        const start = active.get(winId)!;
+        if (elapsed > start) windows.push({ key: winId, start, end: elapsed });
+        active.delete(winId);
+      }
+    }
+    // Cửa sổ chưa có stop_measurement: đóng tại thời điểm hiện tại (elapsed) nếu có mốc bắt đầu.
+    for (const [winId, start] of active.entries()) {
+      if (elapsed > start) windows.push({ key: winId, start, end: elapsed });
+    }
+    const ordered = ['PRESSURE_REF_1', 'PRESSURE_REF_2', 'PRESSURE_REF_3']
+      .map((key) => windows.find((w) => w.key === key))
+      .filter(Boolean) as Array<{ key: string; start: number; end: number }>;
+    return ordered.length > 0 ? ordered : null;
+  }
+
+  private safeParseJsonArray(raw: string): any[] {
+    try { const parsed = JSON.parse(raw); return Array.isArray(parsed) ? parsed : []; } catch { return []; }
+  }
+
   /**
    * PRESSURE_REF_1/2/3: average PRESSURE thật của 3 gói PPS_REF trong từng cửa sổ đo
-   * (windowId PRESSURE_REF_1/2/3; mặc định 90-270s, 330-510s, 570-750s tính từ
-   * session.started_at). Không dùng outputVar mô phỏng, không đổi đơn vị/ngưỡng,
-   * không suy diễn khi thiếu gói/cửa sổ.
+   * (ưu tiên simulation_flow: start/stop_measurement + delaySeconds; fallback
+   * measurement_windows / 90-270s, 330-510s, 570-750s từ session.started_at).
+   * Không dùng outputVar/simulation_vars, không đổi đơn vị, không suy diễn khi thiếu.
    */
   private async resolvePressureRefValuesFromWindows(options: {
     manager?: any;
     refPackets?: any[];
     refEui?: string;
+    item?: any;
+    batch?: any;
     startedAt?: string | Date;
     criteria?: any;
   }): Promise<Record<string, number>> {
@@ -3867,11 +3941,16 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       { key: 'PRESSURE_REF_2', start: 330, end: 510 },
       { key: 'PRESSURE_REF_3', start: 570, end: 750 },
     ];
+    const flowWindows = this.deriveWindowsFromSimulationFlow(options.batch);
     const configured: any[] = (options.criteria?.measurement_windows || options.criteria?.measurementWindows || [])
       .filter((w: any) => String(w?.targetDevice || w?.device_target || w?.deviceTarget || '').toUpperCase() === 'PPS_REF'
         && String(w?.metric || w?.field || '').toUpperCase() === 'PRESSURE'
         && /^PRESSURE_REF_[123]$/i.test(String(w?.windowId || w?.window_id || '').trim()));
     const windows = canonicalWindows.map((def) => {
+      if (flowWindows) {
+        const fw = flowWindows.find((w) => w.key === def.key);
+        if (fw) return fw;
+      }
       const cfg = configured.find((w) => String(w.windowId || w.window_id).trim().toUpperCase() === def.key);
       const start = cfg?.start_offset_sec ?? cfg?.startOffsetSec ?? cfg?.start_seconds ?? cfg?.startSeconds ?? cfg?.start_time ?? def.start;
       const end = cfg?.end_offset_sec ?? cfg?.endOffsetSec;
@@ -3881,9 +3960,10 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       return { key: def.key, start: Number(start), end: Number(start) + Number(duration) };
     });
 
+    const refEui = options.refEui || this.resolvePpsRefEuiForItem(options.item, options.batch);
     let refPackets = options.refPackets;
-    if (!refPackets && options.manager?.query && options.refEui) {
-      refPackets = await this.loadBatchItemPackets(options.manager, { dev_eui: options.refEui }, { started_at: options.startedAt });
+    if (!refPackets && options.manager?.query && refEui) {
+      refPackets = await this.loadBatchItemPackets(options.manager, { dev_eui: refEui }, { started_at: options.startedAt });
     }
     if (!Array.isArray(refPackets) || refPackets.length === 0 || !options.startedAt) return {};
 
@@ -3896,9 +3976,9 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       const winEnd = startedMs + win.end * 1000;
       const vals: number[] = [];
       for (const p of refPackets) {
-        const ts = new Date(p?.created_at || p?.createdAt).getTime();
+        const ts = new Date(p?.created_at || p?.createdAt || p?.timestamp).getTime();
         if (!Number.isFinite(ts) || ts < winStart || ts > winEnd) continue;
-        const dec = p?.decoded_payload || p?.decodedPayload || {};
+        const dec = p?.decoded_payload || p?.decodedPayload || p?.data || {};
         const entry = Object.entries(dec).find(([k]) => k.toUpperCase() === 'PRESSURE');
         if (entry && entry[1] !== null && entry[1] !== undefined && Number.isFinite(Number(entry[1]))) {
           vals.push(Number(entry[1]));
@@ -7001,17 +7081,26 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       ).catch(() => []);
 
       const criteria = await this.resolveBatchCriteria(batch, manager);
-      const pressureRefValues = await this.resolvePressureRefValuesFromWindows({
-        manager,
-        refEui: items[0]?.reference_dev_eui,
-        startedAt: session.started_at || batch.started_at,
-        criteria,
-      });
+      const refValuesCache = new Map<string, Record<string, number>>();
       let allPass = true;
       const finished = new Date();
       for (const item of items) {
         const comp = item.comparison_result || {};
         const packetBatch = { ...batch, started_at: session.started_at || batch.started_at };
+        const itemRefEui = this.resolvePpsRefEuiForItem(item, batch);
+        const cacheKey = itemRefEui || `item:${item.id || item.serial_number}`;
+        let pressureRefValues = refValuesCache.get(cacheKey);
+        if (!pressureRefValues) {
+          pressureRefValues = await this.resolvePressureRefValuesFromWindows({
+            manager,
+            item,
+            batch,
+            refEui: itemRefEui || undefined,
+            startedAt: session.started_at || batch.started_at,
+            criteria,
+          });
+          refValuesCache.set(cacheKey, pressureRefValues);
+        }
         const packets = await this.loadBatchItemPackets(manager, item, packetBatch);
         const evaluation = await this.evaluateBatchItem(item, criteria, packets, {
           referencePackets: await this.loadBatchItemPackets(manager, {
@@ -8235,7 +8324,20 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           }
 
           const liveCriteria = await this.resolveBatchCriteria(batch, ds);
-          const livePressureRefValues = await this.resolvePressureRefValuesFromWindows({ refPackets, startedAt: statusBase, criteria: liveCriteria });
+          const itemPpsRefEui = this.resolvePpsRefEuiForItem(item, batch);
+          const itemPpsRefPackets = itemPpsRefEui
+            ? (referenceDevices.find((d: any) => String(d.devEui || '').replace(/[^a-fA-F0-9]/g, '').toLowerCase() === itemPpsRefEui)?.packets
+              || (itemPpsRefEui === String(refEui || '').replace(/[^a-fA-F0-9]/g, '').toLowerCase() ? refPackets : undefined))
+            : undefined;
+          const livePressureRefValues = await this.resolvePressureRefValuesFromWindows({
+            manager: ds,
+            item,
+            batch,
+            refEui: itemPpsRefEui || undefined,
+            refPackets: itemPpsRefPackets,
+            startedAt: statusBase,
+            criteria: liveCriteria,
+          });
           const liveEvaluation = await this.evaluateBatchItem(item, liveCriteria, dutPackets, {
             referencePackets: refPackets,
             multiReferencePackets: referenceDevices.length ? { [item.reference_serial_number || item.reference_dev_eui || 'reference']: refPackets } : {},
@@ -8265,6 +8367,8 @@ export class TestingAdapterController implements OnApplicationBootstrap {
             tolerance_pass: tolerancePass,
             rule_results: liveEvaluation.ruleResults,
             failed_rules: liveEvaluation.failedRules,
+            rules_passed: liveEvaluation.passedRules,
+            rules_failed: liveEvaluation.failedCount,
             autocheck_verdict: liveEvaluation.verdict,
             autocheck_reason: liveEvaluation.reason,
             rssi: latestDut?.rssi ?? null,
@@ -8296,6 +8400,8 @@ export class TestingAdapterController implements OnApplicationBootstrap {
             ref_hum: refH,
           };
 
+          item.rules_passed = liveEvaluation.passedRules;
+          item.rules_failed = liveEvaluation.failedCount;
           item.dut_values = dutValues;
           item.reference_values = refValues;
           item.comparison_result = comparison;
@@ -8349,17 +8455,26 @@ export class TestingAdapterController implements OnApplicationBootstrap {
 
         if (remainingSeconds === 0) {
           const criteria = await this.resolveBatchCriteria(batch, ds);
-          const pressureRefValues = await this.resolvePressureRefValuesFromWindows({
-            manager: ds,
-            refEui: items[0]?.reference_dev_eui,
-            startedAt: statusBase,
-            criteria,
-          });
+          const refValuesCache = new Map<string, Record<string, number>>();
           let allPass = true;
           const finished = new Date();
           for (const item of items) {
             const comp = item.comparison_result || {};
             const packets = await this.loadBatchItemPackets(ds, item, { ...batch, started_at: statusBase });
+            const itemRefEui = this.resolvePpsRefEuiForItem(item, batch);
+            const cacheKey = itemRefEui || `item:${item.id || item.serial_number}`;
+            let pressureRefValues = refValuesCache.get(cacheKey);
+            if (!pressureRefValues) {
+              pressureRefValues = await this.resolvePressureRefValuesFromWindows({
+                manager: ds,
+                item,
+                batch,
+                refEui: itemRefEui || undefined,
+                startedAt: statusBase,
+                criteria,
+              });
+              refValuesCache.set(cacheKey, pressureRefValues);
+            }
             const evaluation = await this.evaluateBatchItem(item, criteria, packets, {
               allowNoPackets: true,
               pressureRefValues,
