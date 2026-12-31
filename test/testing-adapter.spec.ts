@@ -1017,8 +1017,8 @@ async function runTests() {
     verdict: 'PENDING',
   }];
   const cleanupItems: any[] = [
-    { id: 'item-cleanup-own', batch_id: cleanupBatchId, session_id: cleanupSessionId, device_test_registration_id: 'reg-cleanup-001', serial_number: 'SN-CLEANUP-DUT', dev_eui: 'AABBCCDDEEFF0022', status: 'RUNNING' },
-    { id: 'item-cleanup-other', batch_id: cleanupBatchId, session_id: 'sess-other-user', device_test_registration_id: 'reg-cleanup-other', serial_number: 'SN-OTHER-DUT', dev_eui: 'AABBCCDDEEFF0033', status: 'RUNNING' },
+    { id: 'item-cleanup-own', batch_id: cleanupBatchId, session_id: cleanupSessionId, device_test_registration_id: 'reg-cleanup-001', serial_number: 'SN-CLEANUP-DUT', dev_eui: 'AABBCCDDEEFF0022', status: 'RUNNING', session_status: 'COMPLETED' },
+    { id: 'item-cleanup-other', batch_id: cleanupBatchId, session_id: 'sess-other-user', device_test_registration_id: 'reg-cleanup-other', serial_number: 'SN-OTHER-DUT', dev_eui: 'AABBCCDDEEFF0033', status: 'RUNNING', session_status: 'RUNNING' },
   ];
   const cleanupQueries: string[] = [];
   const cleanupDs: any = {
@@ -1032,16 +1032,20 @@ async function runTests() {
       if (/DELETE\s+FROM\s+system_schema\.device_test_registrations/i.test(sql)) {
         const ids = Array.isArray(params[0]) ? params[0] : [params[0]];
         const euis = Array.isArray(params[1]) ? params[1] : [];
-        const serials = Array.isArray(params[2]) ? params[2] : [];
         for (let idx = cleanupRegistrations.length - 1; idx >= 0; idx--) {
           const r = cleanupRegistrations[idx];
           const normEui = String(r.dev_eui || '').toLowerCase().replace(/:/g, '');
-          const normSerial = String(r.serial_number || '').trim().toLowerCase();
-          if (ids.includes(r.id) || euis.includes(normEui) || serials.includes(normSerial)) {
-            cleanupRegistrations.splice(idx, 1);
-          }
+          if (ids.includes(r.id) || euis.includes(normEui)) cleanupRegistrations.splice(idx, 1);
         }
         return [];
+      }
+      if (sql.includes('SELECT r.id, r.dev_eui, r.serial_number, r.is_reference')) {
+        return cleanupRegistrations.filter(r => (params[0] || []).includes(String(r.dev_eui || '').toLowerCase().replace(/:/g, '')));
+      }
+      if (sql.includes('reg_reference_devices_data')) return [];
+      if (sql.includes('WHERE is_reference = true')) return [];
+      if (sql.includes("s.status = 'RUNNING'") && sql.includes('s.id <> $1')) {
+        return cleanupItems.filter(i => i.session_status === 'RUNNING' && i.session_id !== params[0]);
       }
       if (/FROM\s+system_schema\.device_test_batch_sessions/i.test(sql) && !sql.includes('NOT EXISTS')) {
         if (sql.includes('INSERT INTO')) return [];
@@ -1086,11 +1090,11 @@ async function runTests() {
   if (!regDelete) {
     throw new Error('completeTestBatch must delete completed DUT from source device_test_registrations');
   }
-  if (!regDelete.includes('LOWER(REPLACE(COALESCE(r.dev_eui') || !regDelete.includes('LOWER(TRIM(COALESCE(r.serial_number')) {
-    throw new Error('Registration delete must be scoped by batch item id / dev_eui / serial_number');
+  if (!regDelete.includes('LOWER(REPLACE(COALESCE(r.dev_eui') || !regDelete.includes('s.id <> $4')) {
+    throw new Error('Registration delete must be scoped by batch item id / dev_eui with session-based NOT EXISTS');
   }
-  if (!regDelete.includes('NOT EXISTS')) {
-    throw new Error('Registration delete must preserve registrations used by other RUNNING batches');
+  if (regDelete.includes('serial_number')) {
+    throw new Error('Registration delete must NOT use serial_number alone');
   }
   if (cleanupRegistrations.some(r => r.id === 'reg-cleanup-001')) {
     throw new Error('Completed DUT registration must be removed from the source list');

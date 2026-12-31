@@ -312,6 +312,13 @@ if (sql.includes("status 'RUNNING' LIMIT 1")) return [];
           snr: 8.5,
         }];
       }
+      if (sql.includes('SELECT r.id, r.dev_eui, r.serial_number, r.is_reference')) {
+        return [{ id: 'reg-finish-1', dev_eui: 'aabbccddeeff0011', serial_number: 'SN-FINISH-DUT', is_reference: false,
+          application_id: 'app-itest-001', network_server_id: 'ns-1', network_server_url: 'https://chirpstack.local' }];
+      }
+      if (sql.includes('reg_reference_devices_data')) return [];
+      if (sql.includes('WHERE is_reference = true')) return [];
+      if (sql.includes("s.status = 'RUNNING'") && sql.includes('s.id <> $1')) return [];
       if (sql.includes('SELECT r.id, r.so_id') && sql.includes('device_test_registrations')) {
         return [{
           id: 'reg-finish-1',
@@ -363,17 +370,15 @@ if (sql.includes("status 'RUNNING' LIMIT 1")) return [];
   );
   assert(hasTraceabilityInsert, 'Must push completed test results to traceability_manager.traceability_device');
 
-  // Completed DUTs are removed from device_test_registrations by the identities of
-  // this batch's items (id / dev_eui / serial_number), regardless of created_by/SO
-  // mismatch; registrations still used by another RUNNING batch are preserved.
+  // Completed DUTs are removed from device_test_registrations by verified EUI / registration id
+  // only (no serial-only match); sessions are the sole RUNNING authority, REF preserved.
   const scopedDelete = completionQueries.find(q => /DELETE\s+FROM\s+system_schema\.device_test_registrations/i.test(q));
   assert.ok(scopedDelete, 'Must delete completed DUT from device_test_registrations source list');
   assert.ok(scopedDelete.includes("LOWER(REPLACE(COALESCE(r.dev_eui"), 'Delete must match by dev_eui');
-  assert.ok(scopedDelete.includes("LOWER(TRIM(COALESCE(r.serial_number"), 'Delete must match by serial_number');
-  assert.ok(scopedDelete.includes('NOT EXISTS'), 'Delete must preserve registrations of other RUNNING batches');
+  assert.ok(!scopedDelete.includes('serial_number'), 'Delete must NOT use serial_number alone');
+  assert.ok(scopedDelete.includes('s.id <> $4'), 'Delete must preserve registrations of other RUNNING sessions');
   const deleteParams = completionDeletes[0] || [];
-  assert.deepStrictEqual(deleteParams[0], ['reg-finish-1'], 'Only this batch item registration id may be deleted');
-  assert.ok(Array.isArray(deleteParams[1]) && Array.isArray(deleteParams[2]), 'Delete must pass dev_eui and serial_number lists');
+  assert.ok(Array.isArray(deleteParams[1]) && Array.isArray(deleteParams[2]), 'Delete must pass dev_eui and REF exclusion lists');
 
   // --- TEST: Mixed batch (1 PASS + 1 FAIL) => batch DONE/COMPLETED, item verdicts per device ---
   const mixedItems: any[] = [

@@ -6975,138 +6975,172 @@ export class TestingAdapterController implements OnApplicationBootstrap {
     items: any[],
     username: string,
   ): Promise<Array<{ devEui: string; registrationId: string | null; networkServerId: string | null; networkServerUrl: string | null; applicationId: string | null; referenceDevEuis: string[] }>> {
+    // Chỉ xử lý EUI chuẩn 16 hex lấy TỪ ITEM (không dùng serial đơn độc để xóa).
     const normalizeEui = (v: any) => String(v || '').replace(/[^0-9a-f]/gi, '').toLowerCase();
     const validEui = (e: string) => /^[0-9a-f]{16}$/i.test(e);
-    const registrationIds = (items || [])
-      .map((i: any) => i.device_test_registration_id || i.registration_id)
-      .filter(Boolean);
-    const devEuis = (items || [])
+    const itemEuis = Array.from(new Set((items || [])
       .map((i: any) => normalizeEui(i.dev_eui))
-      .filter(validEui);
-    const serials = (items || [])
-      .map((i: any) => String(i.serial_number || '').trim().toLowerCase())
-      .filter(Boolean);
-    if (!registrationIds.length && !devEuis.length && !serials.length) return [];
+      .filter(validEui)));
+    if (!itemEuis.length) return [];
 
-    // LƯU THÔNG TIN CẦN THIẾT TRƯỚC KHI XOÁ LOCAL:
-    // DUT thực tế có device_test_registration_id = NULL → phải JOIN theo DevEUI (không chỉ serial)
-    // để tìm đúng registration, lấy network_server_id/url, application_id, is_reference
-    // và danh sách reference_devices_data (kể cả multi-REF).
-    let snapshotRows: any[] = [];
+    const addRef = (refSet: Set<string>, v: any) => {
+      const e = normalizeEui(v);
+      if (validEui(e)) refSet.add(e);
+    };
+    const parseRefs = (v: any) => Array.isArray(v) ? v
+      : (typeof v === 'string' ? (() => { try { return JSON.parse(v); } catch { return []; } })() : []);
+
+    // FAIL CLOSED: mọi query guard lỗi → dừng, KHÔNG xóa local, KHÔNG lập plan.
+    // 1. Snapshot registration theo đúng EUI (duy nhất) + REF metadata.
+    let snapshotRows: any[];
     try {
       snapshotRows = await this.queryBatchTransaction(manager, `
         SELECT r.id, r.dev_eui, r.serial_number, r.is_reference,
                r.network_server_id, r.network_server_url, r.application_id,
                r.reference_devices_data, r.reference_dev_eui
         FROM system_schema.device_test_registrations r
-        WHERE (
-            r.id = ANY($1)
-            OR LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', '')) = ANY($2)
-            OR LOWER(TRIM(COALESCE(r.serial_number, ''))) = ANY($3)
-          )
-      `, [registrationIds, devEuis, serials]).catch(() => []);
-    } catch {}
-
-    // Tập REF tuyệt đối không được gỡ: is_reference=true, reference_dev_eui,
-    // hoặc mọi DevEUI trong reference_devices_data (multi-REF), kể cả REF trùng DUT khác.
-    const refEuiSet = new Set<string>();
-    for (const r of snapshotRows) {
-      if (r?.is_reference === true || r?.is_reference === 'true' || r?.is_reference === 1) {
-        const e = normalizeEui(r.dev_eui); if (validEui(e)) refEuiSet.add(e);
-      }
-      const directRef = normalizeEui(r?.reference_dev_eui);
-      if (validEui(directRef)) refEuiSet.add(directRef);
-      const refsData = r?.reference_devices_data;
-      const arr = Array.isArray(refsData) ? refsData : (typeof refsData === 'string' ? (() => { try { return JSON.parse(refsData); } catch { return []; } })() : []);
-      for (const rd of Array.isArray(arr) ? arr : []) {
-        const e = normalizeEui(rd?.devEui || rd?.dev_eui || rd?.networkId || rd?.network_id || rd?.referenceDevEui);
-        if (validEui(e)) refEuiSet.add(e);
-      }
+        WHERE LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', '')) = ANY($1)
+      `, [itemEuis]);
+    } catch (err: any) {
+      this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua: lỗi đọc registration snapshot (${err?.message})`);
+      return [];
     }
 
-    // Kiểm tra còn dùng ở session/batch RUNNING khác (kể cả cùng batch) trước khi xóa local.
-    const stillUsedRows: any[] = await this.queryBatchTransaction(manager, `
-      SELECT bi.dev_eui, bi.serial_number, bi.device_test_registration_id,
-             s.id AS session_id, b.id AS batch_id
-      FROM system_schema.device_test_batch_items bi
-      JOIN system_schema.device_test_batch_sessions s
-        ON s.id = bi.session_id AND s.status = 'RUNNING'
-      JOIN system_schema.device_test_batches b
-        ON b.id = bi.batch_id AND b.status = 'RUNNING'
-      WHERE bi.batch_id <> $1
-    `, [batchId]).catch(() => []);
+    // 2. REF toàn cục: is_reference=true, reference_dev_eui, reference_devices_data (multi-REF)
+    //    của mọi registration, VÀ mọi item thuộc session/batch khác (kể cả session RUNNING CÙNG batch).
+    const refEuiSet = new Set<string>();
+    for (const r of snapshotRows || []) {
+      if (r?.is_reference === true || r?.is_reference === 'true' || r?.is_reference === 1) addRef(refEuiSet, r.dev_eui);
+      addRef(refEuiSet, r?.reference_dev_eui);
+      for (const rd of parseRefs(r?.reference_devices_data)) {
+        addRef(refEuiSet, rd?.devEui || rd?.dev_eui || rd?.networkId || rd?.network_id || rd?.referenceDevEui);
+      }
+    }
+    let globalRefRows: any[];
+    let globalRefRegs: any[];
+    try {
+      globalRefRows = await this.queryBatchTransaction(manager, `
+        SELECT bi.reference_dev_eui, bi.reference_devices_data,
+               r.reference_devices_data AS reg_reference_devices_data
+        FROM system_schema.device_test_batch_items bi
+        LEFT JOIN system_schema.device_test_registrations r
+          ON LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', '')) = LOWER(REPLACE(COALESCE(bi.dev_eui, ''), ':', ''))
+        WHERE (bi.batch_id <> $1 OR bi.session_id IS DISTINCT FROM $2)
+          AND (bi.reference_dev_eui IS NOT NULL OR bi.reference_devices_data IS NOT NULL
+               OR r.reference_devices_data IS NOT NULL)
+      `, [batchId, items?.[0]?.session_id || null]);
+      globalRefRegs = await this.queryBatchTransaction(manager, `
+        SELECT dev_eui, reference_devices_data FROM system_schema.device_test_registrations
+        WHERE is_reference = true
+      `);
+    } catch (err: any) {
+      this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua: lỗi đọc REF toàn cục (${err?.message})`);
+      return [];
+    }
+    for (const row of globalRefRows || []) {
+      addRef(refEuiSet, row?.reference_dev_eui);
+      for (const field of [row?.reference_devices_data, row?.reg_reference_devices_data]) {
+        for (const rd of parseRefs(field)) addRef(refEuiSet, rd?.devEui || rd?.dev_eui || rd?.networkId || rd?.network_id || rd?.referenceDevEui);
+      }
+    }
+    for (const r of globalRefRegs || []) {
+      addRef(refEuiSet, r?.dev_eui);
+      for (const rd of parseRefs(r?.reference_devices_data)) addRef(refEuiSet, rd?.devEui || rd?.dev_eui || rd?.networkId || rd?.network_id || rd?.referenceDevEui);
+    }
+
+    // 3. Session RUNNING là nguồn xác thực DUY NHẤT (KHÔNG dựa b.status).
+    //    Chặn mọi item thuộc session RUNNING khác, kể cả CÙNG batch.
+    let stillUsedRows: any[];
+    try {
+      stillUsedRows = await this.queryBatchTransaction(manager, `
+        SELECT bi.dev_eui, bi.device_test_registration_id, s.id AS session_id, bi.batch_id
+        FROM system_schema.device_test_batch_items bi
+        JOIN system_schema.device_test_batch_sessions s
+          ON s.id = bi.session_id AND s.status = 'RUNNING'
+        WHERE s.id <> $1
+      `, [items?.[0]?.session_id || null]);
+    } catch (err: any) {
+      this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua: lỗi kiểm tra session RUNNING (${err?.message})`);
+      return [];
+    }
     const busyEuis = new Set((stillUsedRows || []).map((r: any) => normalizeEui(r.dev_eui)));
     const busyRegIds = new Set((stillUsedRows || []).map((r: any) => r.device_test_registration_id).filter(Boolean));
 
-    // Chỉ xoá đúng registration của DUT thuộc batch/session vừa complete (theo id,
-    // dev_eui hoặc serial_number), không phụ thuộc created_by/so_number có khớp hay không.
-    // Bảo vệ REF (is_reference / reference_devices_data) ở CẢ local SQL.
-    await this.queryBatchTransaction(manager, `
-      DELETE FROM system_schema.device_test_registrations r
-      WHERE (
-          (r.id = ANY($1) OR LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', '')) = ANY($2)
-           OR LOWER(TRIM(COALESCE(r.serial_number, ''))) = ANY($3))
-          AND COALESCE(r.is_reference, false) = false
-          AND LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', '')) <> ALL($5)
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM system_schema.device_test_batch_items bi
-          JOIN system_schema.device_test_batch_sessions s
-            ON s.id = bi.session_id AND s.status = 'RUNNING'
-          JOIN system_schema.device_test_batches b
-            ON b.id = bi.batch_id AND b.status = 'RUNNING'
-          WHERE bi.batch_id <> $4
-            AND (
-              bi.device_test_registration_id = r.id
-              OR LOWER(REPLACE(COALESCE(bi.dev_eui, ''), ':', '')) = LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', ''))
-              OR LOWER(TRIM(COALESCE(bi.serial_number, ''))) = LOWER(TRIM(COALESCE(r.serial_number, '')))
-            )
-        )
-    `, [registrationIds, devEuis, serials, batchId, Array.from(refEuiSet)]).catch(() => undefined);
-
-    // Lập kế hoạch gỡ ChirpStack chỉ cho DUT duy nhất của đúng phiên, còn tồn tại registration
-    // (đã xác minh Join theo DevEUI khi thiếu registration_id), không REF, không thiết bị bận.
+    // 4. Mỗi EUI phải có ĐÚNG 1 registration (trùng / không rõ → bỏ qua EUI đó, fail closed).
     const byEui = new Map<string, any>();
-    for (const r of snapshotRows) {
-      const e = normalizeEui(r?.dev_eui);
-      if (!validEui(e) || refEuiSet.has(e)) continue;
-      const matchedById = registrationIds.includes(r.id);
-      const matchedBySerial = serials.includes(String(r.serial_number || '').trim().toLowerCase());
-      if (!matchedById && !devEuis.includes(e) && !matchedBySerial) continue;
-      // Ưu tiên bản g JOIN đúng DevEUI từ item (kể cả khi item.device_test_registration_id NULL).
-      if (!byEui.has(e) || matchedById) byEui.set(e, r);
-    }
-    const plan: Array<{ devEui: string; registrationId: string | null; networkServerId: string | null; networkServerUrl: string | null; applicationId: string | null; referenceDevEuis: string[] }> = [];
-    for (const [e, r] of byEui.entries()) {
-      if (busyEuis.has(e)) continue;
-      if (busyRegIds.has(r.id)) continue;
+    for (const e of itemEuis) {
+      if (refEuiSet.has(e) || busyEuis.has(e)) continue;
+      const matches = (snapshotRows || []).filter((r: any) => normalizeEui(r?.dev_eui) === e);
+      if (matches.length !== 1) {
+        this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${e}: registration không duy nhất (${matches.length})`);
+        continue;
+      }
+      const r = matches[0];
       if (r?.is_reference === true || r?.is_reference === 'true' || r?.is_reference === 1) continue;
-      plan.push({
+      if (busyRegIds.has(r.id)) continue;
+      byEui.set(e, r);
+    }
+    const safeEuis = Array.from(byEui.keys());
+    const safeRegIds = Array.from(byEui.values()).map((r: any) => r.id).filter(Boolean);
+    if (!safeEuis.length) return [];
+
+    // 5. Xóa local CHỈ theo EUI chuẩn + id registration duy nhất đã verified;
+    //    chặn REF, chặn session RUNNING khác (kể cả cùng batch), KHÔNG dùng serial đơn độc.
+    try {
+      await this.queryBatchTransaction(manager, `
+        DELETE FROM system_schema.device_test_registrations r
+        WHERE (
+            r.id = ANY($1)
+            OR LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', '')) = ANY($2)
+          )
+          AND COALESCE(r.is_reference, false) = false
+          AND LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', '')) <> ALL($3)
+          AND NOT EXISTS (
+            SELECT 1 FROM system_schema.device_test_batch_items bi
+            JOIN system_schema.device_test_batch_sessions s
+              ON s.id = bi.session_id AND s.status = 'RUNNING'
+            WHERE s.id <> $4
+              AND (
+                bi.device_test_registration_id = r.id
+                OR LOWER(REPLACE(COALESCE(bi.dev_eui, ''), ':', '')) = LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', ''))
+              )
+          )
+      `, [safeRegIds, safeEuis, Array.from(refEuiSet), items?.[0]?.session_id || null]);
+    } catch (err: any) {
+      this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua: lỗi xóa registration local (${err?.message})`);
+      return [];
+    }
+
+    return safeEuis.map((e) => {
+      const r = byEui.get(e);
+      return {
         devEui: e,
         registrationId: r.id || null,
         networkServerId: r.network_server_id || null,
         networkServerUrl: r.network_server_url || null,
         applicationId: r.application_id || null,
         referenceDevEuis: Array.from(refEuiSet),
-      });
-    }
-    return plan;
+      };
+    });
   }
 
   /**
    * Sau khi DB đã commit, gỡ DUT của đúng phiên khỏi đúng ChirpStack.
-   * Kiểm tra lại trước DELETE, 404 idempotent, không lộ token trong log.
+   * Fail-closed: mọi kiểm tra lỗi / REF mới / session RUNNING mới / server mơ hồ → bỏ qua.
+   * 404 idempotent, không lộ token trong log.
    */
   private async cleanupChirpstackDutDevices(
     ds: any,
     plan: Array<{ devEui: string; registrationId: string | null; networkServerId: string | null; networkServerUrl: string | null; applicationId: string | null; referenceDevEuis: string[] }>,
   ) {
     if (!Array.isArray(plan) || !plan.length || !ds?.query) return;
-    let activeServers: any[] = [];
+    let activeServers: any[];
     try {
-      activeServers = await ds.query(`SELECT id, api_url, api_token, application_id, is_active FROM lorawan_chirpstack.network_servers WHERE is_active = true`).catch(() => []);
-    } catch {}
-    // Server mơ hồ (không đúng 1 active, hoặc thiếu URL/token) → KHÔNG xóa.
+      activeServers = await ds.query(`SELECT id, api_url, api_token, application_id, is_active FROM lorawan_chirpstack.network_servers WHERE is_active = true`);
+    } catch (err: any) {
+      this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua: lỗi đọc active server (${err?.message})`);
+      return;
+    }
     if (!Array.isArray(activeServers) || activeServers.length !== 1) {
       this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua: active server không duy nhất (${activeServers?.length ?? 0})`);
       return;
@@ -7125,39 +7159,45 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       const eui = String(entry?.devEui || '').replace(/[^0-9a-f]/gi, '').toLowerCase();
       if (!/^[0-9a-f]{16}$/.test(eui)) continue;
       if ((entry.referenceDevEuis || []).includes(eui)) continue;
-      // Kiểm tra lại registration trước DELETE (vẫn tồn tại, is_reference=false, đúng server/application).
       try {
-        // Kiểm tra lại registration trước DELETE: sau khi local cleanup xóa đúng DUT,
-        // registration DUT có thể đã không còn → dùng snapshot entry đã lưu TRƯỚC khi xóa local,
-        // nhưng vẫn kiểm tra lại REF trên bảng hiện tại (REF phải còn, không bị xóa).
+        // Kiểm tra lại SAU COMMIT: registration mới / trùng / REF / session RUNNING mới → skip.
         const check = await ds.query(`
-          SELECT r.id, r.is_reference, r.network_server_id, r.network_server_url, r.application_id
+          SELECT r.id, r.is_reference, r.network_server_id, r.network_server_url, r.application_id,
+                 r.reference_devices_data, r.reference_dev_eui
           FROM system_schema.device_test_registrations r
           WHERE LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', '')) = $1
-          LIMIT 2
-        `, [eui]).catch(() => []);
-        if (Array.isArray(check) && check.length > 1) {
-          this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: registration không duy nhất`);
+        `, [eui]);
+        if (!Array.isArray(check) || check.length > 1) {
+          this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: registration sau commit không duy nhất`);
+          continue;
+        }
+        const busyAfter = await ds.query(`
+          SELECT 1 FROM system_schema.device_test_batch_items bi
+          JOIN system_schema.device_test_batch_sessions s
+            ON s.id = bi.session_id AND s.status = 'RUNNING'
+          WHERE LOWER(REPLACE(COALESCE(bi.dev_eui, ''), ':', '')) = $1
+             OR LOWER(REPLACE(COALESCE(bi.reference_dev_eui, ''), ':', '')) = $2
+          LIMIT 1
+        `, [eui, eui]);
+        if (Array.isArray(busyAfter) && busyAfter.length > 0) {
+          this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: có session RUNNING sau commit`);
           continue;
         }
         const existing = check?.[0] || null;
-        // Snapshot entry dùng camelCase; registration row dùng snake_case → chuẩn hoá 2 shape.
+        // Nếu có registration mới sau commit mà là REF → skip; nếu không còn registration → dùng snapshot.
+        if (existing && (existing.is_reference === true || existing.is_reference === 'true' || existing.is_reference === 1)) {
+          this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: registration là REF sau commit`);
+          continue;
+        }
         const r = existing ? {
           network_server_id: existing.network_server_id,
           network_server_url: existing.network_server_url,
           application_id: existing.application_id,
-          is_reference: existing.is_reference,
         } : {
           network_server_id: entry.networkServerId,
           network_server_url: entry.networkServerUrl,
           application_id: entry.applicationId,
-          is_reference: false,
         };
-        if ((existing && (existing.is_reference === true || existing.is_reference === 'true' || existing.is_reference === 1))
-          || (entry.referenceDevEuis || []).includes(eui)) {
-          this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: là REF`);
-          continue;
-        }
         if (entry.networkServerId && String(r.network_server_id) !== String(entry.networkServerId)) continue;
         if (entry.networkServerUrl && this.normalizeUrl(r.network_server_url) !== this.normalizeUrl(entry.networkServerUrl)) continue;
         const appId = String(r.application_id || server.application_id || entry.applicationId || '').trim();
@@ -7165,8 +7205,6 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: thiếu applicationId`);
           continue;
         }
-
-      
         const getRes = await fetch(`${baseUrl}/api/devices/${eui}`, { method: 'GET', headers, signal: AbortSignal.timeout(5000) });
         if (getRes.status === 404) continue; // idempotent
         if (!getRes.ok) {

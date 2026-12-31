@@ -25,12 +25,14 @@ async function testCleanupMismatch() {
         deletes.push(sql);
         const match = (r: any) =>
           (Array.isArray(params[0]) && params[0].includes(r.id)) ||
-          (Array.isArray(params[1]) && params[1].includes(String(r.dev_eui || '').toLowerCase().replace(/:/g, ''))) ||
-          (Array.isArray(params[2]) && params[2].includes(String(r.serial_number || '').toLowerCase()));
+          (Array.isArray(params[1]) && params[1].includes(String(r.dev_eui || '').toLowerCase().replace(/:/g, '').toLowerCase()));
         for (let i = registrations.length - 1; i >= 0; i--) if (match(registrations[i])) registrations.splice(i, 1);
         return [];
       }
       if (sql.includes('DELETE FROM system_schema.device_test_batch_items')) return [];
+      if (sql.includes('SELECT r.id, r.dev_eui, r.serial_number, r.is_reference')) {
+        return registrations.filter(r => (params[0] || []).includes(String(r.dev_eui || '').toLowerCase().replace(/:/g, '')));
+      }
       if (sql.includes('device_test_batch_sessions') && !sql.includes('NOT EXISTS')) {
         if (sql.includes('UPDATE ')) return [];
         return sessions;
@@ -49,7 +51,7 @@ async function testCleanupMismatch() {
   const res = await controller.completeTestBatch(batchId, { user: { username: 'alice' } });
   assert.strictEqual(res.success, true);
   assert.ok(deletes.some((q) => q.includes("LOWER(REPLACE(COALESCE(r.dev_eui")), 'Delete must match by dev_eui');
-  assert.ok(deletes.some((q) => q.includes("LOWER(TRIM(COALESCE(r.serial_number")), 'Delete must match by serial_number');
+  assert.ok(!deletes.some((q) => q.includes('serial_number')), 'Delete must NOT use serial_number alone');
   assert.ok(!registrations.some((r) => r.id === 'reg-1'), 'Mismatched owner/SO registration of completed DUT must be deleted');
   assert.ok(registrations.some((r) => r.id === 'reg-keep'), 'Unrelated registration must remain');
   console.log('✓ Cleanup removes completed DUT despite created_by/SO mismatch');

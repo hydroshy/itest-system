@@ -44,12 +44,11 @@ async function run() {
       if (/DELETE\s+FROM\s+system_schema\.device_test_registrations/i.test(sql)) {
         const ids = Array.isArray(params[0]) ? params[0] : [];
         const euiList = Array.isArray(params[1]) ? params[1] : [];
-        const serialList = Array.isArray(params[2]) ? params[2] : [];
+        const refSet = Array.isArray(params[2]) ? params[2] : [];
         for (let i = registrations.length - 1; i >= 0; i--) {
           const r = registrations[i];
-          if (ids.includes(r.id) || euiList.includes(r.dev_eui.toLowerCase()) || serialList.includes(r.serial_number.toLowerCase())) {
-            registrations.splice(i, 1);
-          }
+          if (r.is_reference || refSet.includes(r.dev_eui.toLowerCase())) continue;
+          if (ids.includes(r.id) || euiList.includes(r.dev_eui.toLowerCase())) registrations.splice(i, 1);
         }
         return [];
       }
@@ -66,6 +65,12 @@ async function run() {
       if (sql.includes('SELECT * FROM system_schema.device_test_batches')) {
         return [{ id: batchId, batch_code: 'BATCH-MY8E6CAR-3I20', created_by: 'Production001', status: 'RUNNING', started_at: new Date(Date.now() - 1000), item_code: 'WSLRW-LSV-01-RN' }];
       }
+      if (sql.includes('SELECT r.id, r.dev_eui, r.serial_number, r.is_reference')) {
+        return registrations.filter(r => (params[0] || []).includes(String(r.dev_eui || '').toLowerCase().replace(/:/g, '')));
+      }
+      if (sql.includes('reg_reference_devices_data')) return [];
+      if (sql.includes('WHERE is_reference = true')) return [];
+      if (sql.includes("s.status = 'RUNNING'") && sql.includes('s.id <> $1')) return [];
       if (sql.includes('device_test_batch_sessions') && !sql.includes('NOT EXISTS')) {
         if (sql.includes('UPDATE ')) {
           historyWrites.push(sql);
