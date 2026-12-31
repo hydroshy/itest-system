@@ -132,6 +132,55 @@ async function main() {
     console.log('✓ Lỗi mạng/403 → warn không lộ token');
 
     calls.length = 0;
+    const nestedOk = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [regDut, regRef1], items: [item] });
+    (global as any).fetch = async (u: string, o: any) => {
+      calls.push(`${o.method}:${u}`);
+      return o.method === 'GET'
+        ? { status: 200, ok: true, json: async () => ({ device: { devEui: DUT, applicationId: APP }, createdAt: '2026-12-31T00:00:00Z' }) }
+        : { status: 204, ok: true };
+    };
+    await c['cleanupChirpstackDutDevices'](nestedOk.ds, plan);
+    assert.strictEqual(calls.filter(x => x.startsWith('GET:')).length, 1);
+    assert.strictEqual(calls.filter(x => x.startsWith('DELETE:')).length, 1);
+    console.log('✓ GET nested {device:{devEui,applicationId},createdAt} đúng → 1 GET + 1 DELETE');
+
+    calls.length = 0;
+    const nestedBadApp = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [regDut, regRef1], items: [item] });
+    (global as any).fetch = async (u: string, o: any) => {
+      calls.push(`${o.method}:${u}`);
+      return o.method === 'GET'
+        ? { status: 200, ok: true, json: async () => ({ device: { devEui: DUT, applicationId: 'app-OTHER' } }) }
+        : { status: 204, ok: true };
+    };
+    await c['cleanupChirpstackDutDevices'](nestedBadApp.ds, plan);
+    assert.strictEqual(calls.filter(x => x.startsWith('DELETE:')).length, 0);
+    console.log('✓ GET nested sai applicationId → KHÔNG DELETE');
+
+    calls.length = 0;
+    const nestedBadEui = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [regDut, regRef1], items: [item] });
+    (global as any).fetch = async (u: string, o: any) => {
+      calls.push(`${o.method}:${u}`);
+      return o.method === 'GET'
+        ? { status: 200, ok: true, json: async () => ({ device: { devEui: '1111222233334444', applicationId: APP } }) }
+        : { status: 204, ok: true };
+    };
+    await c['cleanupChirpstackDutDevices'](nestedBadEui.ds, plan);
+    assert.strictEqual(calls.filter(x => x.startsWith('DELETE:')).length, 0);
+    console.log('✓ GET nested sai devEui → KHÔNG DELETE');
+
+    calls.length = 0;
+    const nestedNoApp = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [regDut, regRef1], items: [item] });
+    (global as any).fetch = async (u: string, o: any) => {
+      calls.push(`${o.method}:${u}`);
+      return o.method === 'GET'
+        ? { status: 200, ok: true, json: async () => ({ device: { devEui: DUT }, createdAt: '2026-12-31T00:00:00Z' }) }
+        : { status: 204, ok: true };
+    };
+    await c['cleanupChirpstackDutDevices'](nestedNoApp.ds, plan);
+    assert.strictEqual(calls.filter(x => x.startsWith('DELETE:')).length, 0);
+    console.log('✓ GET nested thiếu applicationId → KHÔNG DELETE');
+
+    calls.length = 0;
     const wrongServer = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [regDut, regRef1], items: [item],
       activeServers: [{ id: 'ns-OTHER', api_url: 'https://chirpstack.local', api_token: TOKEN, application_id: APP }] });
     await c['cleanupChirpstackDutDevices'](wrongServer.ds, plan);

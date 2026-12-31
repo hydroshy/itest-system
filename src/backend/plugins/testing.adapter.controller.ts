@@ -7208,7 +7208,13 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           continue;
         }
         const devObj: any = await getRes.json().catch(() => ({}));
-        const csAppId = String(devObj?.applicationId || '').trim();
+        const device = devObj?.device ?? devObj;
+        const csDevEui = String(device?.devEui ?? device?.dev_eui ?? '').replace(/[^0-9a-f]/gi, '').toLowerCase();
+        if (csDevEui && csDevEui !== eui) {
+          this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: devEui ChirpStack không khớp`);
+          continue;
+        }
+        const csAppId = String(device?.applicationId ?? device?.application_id ?? '').trim();
         if (!csAppId || csAppId !== appId) {
           this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: applicationId ChirpStack không khớp snapshot`);
           continue;
