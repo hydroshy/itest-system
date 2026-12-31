@@ -993,6 +993,9 @@ async function runTests() {
     id: 'reg-cleanup-001',
     serial_number: 'SN-CLEANUP-DUT',
     dev_eui: 'AABBCCDDEEFF0022',
+    network_server_id: 'ns-1',
+    network_server_url: 'https://chirpstack.local',
+    application_id: 'app-itest-001',
     created_by: 'test-user',
     so_number: 'SO-CLEANUP-A',
     item_code: 'LR-SENSOR-TEMP-V1',
@@ -1026,6 +1029,15 @@ async function runTests() {
     query: async (sql: string, params: any[] = []) => {
       cleanupQueries.push(sql);
       if (/^(SAVEPOINT|RELEASE SAVEPOINT|ROLLBACK TO SAVEPOINT)/.test(sql)) return [];
+      if (sql.includes('SELECT r.id, r.dev_eui, r.serial_number, r.is_reference')) {
+        return cleanupRegistrations.filter(r => (params[0] || []).includes(String(r.dev_eui || '').toLowerCase().replace(/:/g, '')));
+      }
+      if (sql.includes('SELECT dev_eui FROM system_schema.device_test_registrations WHERE is_reference = true')) return [];
+      if (sql.includes('FROM system_schema.device_test_batch_items') && sql.includes('reference_devices_data') && !sql.includes('JOIN')) return [];
+      if (sql.includes('SELECT reference_devices FROM system_schema.device_test_batches')) return [];
+      if (sql.includes("s.status = 'RUNNING'") && sql.includes('s.id <> $1')) {
+        return cleanupItems.filter(i => i.session_status === 'RUNNING' && i.session_id !== params[0]);
+      }
       if (sql.includes('SELECT * FROM system_schema.device_test_batches') || sql.includes('FROM system_schema.device_test_batches WHERE id = $1')) {
         return [{ id: cleanupBatchId, batch_code: 'BATCH-CLEANUP-001', created_by: 'test-user', status: 'RUNNING', started_at: new Date(Date.now() - 1000), item_code: 'LR-SENSOR-TEMP-V1' }];
       }

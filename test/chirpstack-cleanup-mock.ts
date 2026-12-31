@@ -1,5 +1,5 @@
 /**
- * Shared mock DS for ChirpStack DUT cleanup tests (fail-closed, session-based, EUI-only).
+ * Shared mock DS for ChirpStack DUT cleanup tests v4 (real schema columns only).
  */
 export function makeCleanupMock(opts: {
   batchId: string;
@@ -8,12 +8,13 @@ export function makeCleanupMock(opts: {
   items: any[];
   sessions?: any[];
   globalRefRows?: any[];
-  globalRefRegs?: any[];
+  globalRefBatchRows?: any[];
   activeServers?: any[];
   order?: string[];
   csCalls?: string[];
   rollback?: boolean;
-  failOn?: string[]; // sql substrings that must throw (fail-closed tests)
+  failOn?: string[];
+  postCommitRegistration?: any[];
 }) {
   const order = opts.order || [];
   const csCalls = opts.csCalls || [];
@@ -30,8 +31,16 @@ export function makeCleanupMock(opts: {
       if (sql.includes('SELECT r.id, r.dev_eui, r.serial_number, r.is_reference')) {
         return opts.registrations.filter(r => (params[0] || []).includes(r.dev_eui.toLowerCase()));
       }
-      if (sql.includes('reg_reference_devices_data')) return opts.globalRefRows || [];
-      if (sql.includes('WHERE is_reference = true')) return opts.globalRefRegs || [];
+      if (sql.includes('SELECT dev_eui FROM system_schema.device_test_registrations WHERE is_reference = true')) {
+        return opts.registrations.filter(r => r.is_reference === true).map(r => ({ dev_eui: r.dev_eui }));
+      }
+      if (sql.includes('FROM system_schema.device_test_batch_items') && sql.includes('reference_devices_data') && !sql.includes('JOIN')) {
+        return opts.globalRefRows !== undefined ? opts.globalRefRows
+          : (opts.items || []).filter(i => i.reference_dev_eui !== undefined || i.reference_devices_data !== undefined);
+      }
+      if (sql.includes('SELECT reference_devices FROM system_schema.device_test_batches')) {
+        return opts.globalRefBatchRows || [];
+      }
       if (sql.includes("s.status = 'RUNNING'") && sql.includes('s.id <> $1')) {
         return (opts.items || []).filter(i => i.session_id !== params[0] && i.session_status === 'RUNNING');
       }
@@ -63,12 +72,14 @@ export function makeCleanupMock(opts: {
         return opts.activeServers !== undefined ? opts.activeServers
           : [{ id: 'ns-1', api_url: 'https://chirpstack.local', api_token: 'SECRET_TOKEN_MUST_NOT_LEAK', application_id: 'app-itest-001' }];
       }
-      if (sql.includes('FROM system_schema.device_test_registrations') && sql.includes('WHERE LOWER(REPLACE')) {
-        return opts.registrations.filter(r => r.dev_eui.toLowerCase() === params[0]);
+      if (sql.includes('SELECT id, is_reference FROM system_schema.device_test_registrations')) {
+        return opts.postCommitRegistration !== undefined ? opts.postCommitRegistration : [];
       }
-      if (sql.includes("ON s.id = bi.session_id AND s.status = 'RUNNING'") && sql.includes('busyAfter')) return [];
       if (sql.includes('SELECT 1 FROM system_schema.device_test_batch_items bi') && sql.includes('LIMIT 1')) {
         return (opts.items || []).filter(i => i.session_status === 'RUNNING' && (i.dev_eui === params[0] || i.reference_dev_eui === params[1]));
+      }
+      if (sql.includes('SELECT 1 FROM system_schema.device_test_batch_items') && sql.includes('reference_dev_eui') && sql.includes('LIMIT 1')) {
+        return (opts.items || []).filter(i => i.reference_dev_eui === params[0]);
       }
       return [];
     },

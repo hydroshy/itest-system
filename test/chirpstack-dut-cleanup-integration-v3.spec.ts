@@ -32,7 +32,7 @@ async function main() {
   const session = { id: SESS, batch_id: BATCH, created_by: 'user1', status: 'RUNNING', started_at: new Date(Date.now() - 100000) };
 
   const m = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [{ ...regDut }, { ...regRef1 }, { ...regRef2 }],
-    items: [item], sessions: [session], globalRefRegs: [regRef1, regRef2] });
+    items: [item], sessions: [session] });
   (global as any).fetch = async (url: string, opts: any) => {
     m.csCalls.push(`${opts.method}:${url}`);
     return opts.method === 'GET'

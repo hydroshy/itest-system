@@ -6991,13 +6991,12 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       : (typeof v === 'string' ? (() => { try { return JSON.parse(v); } catch { return []; } })() : []);
 
     // FAIL CLOSED: mọi query guard lỗi → dừng, KHÔNG xóa local, KHÔNG lập plan.
-    // 1. Snapshot registration theo đúng EUI (duy nhất) + REF metadata.
+    // 1. Snapshot CHỈ 7 cột có thật trên device_test_registrations (KHÔNG reference_dev_eui / reference_devices_data).
     let snapshotRows: any[];
     try {
       snapshotRows = await this.queryBatchTransaction(manager, `
         SELECT r.id, r.dev_eui, r.serial_number, r.is_reference,
-               r.network_server_id, r.network_server_url, r.application_id,
-               r.reference_devices_data, r.reference_dev_eui
+               r.network_server_id, r.network_server_url, r.application_id
         FROM system_schema.device_test_registrations r
         WHERE LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', '')) = ANY($1)
       `, [itemEuis]);
@@ -7006,46 +7005,42 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       return [];
     }
 
-    // 2. REF toàn cục: is_reference=true, reference_dev_eui, reference_devices_data (multi-REF)
-    //    của mọi registration, VÀ mọi item thuộc session/batch khác (kể cả session RUNNING CÙNG batch).
+    // 2. REF toàn cục (KHÔNG đọc cột REF trên device_test_registrations):
+    //    a) mọi registration is_reference=true
+    //    b) mọi device_test_batch_items.reference_dev_eui / reference_devices_data (KỂ CẢ chính session này)
+    //    c) mọi device_test_batches.reference_devices (jsonb array devEui)
     const refEuiSet = new Set<string>();
-    for (const r of snapshotRows || []) {
-      if (r?.is_reference === true || r?.is_reference === 'true' || r?.is_reference === 1) addRef(refEuiSet, r.dev_eui);
-      addRef(refEuiSet, r?.reference_dev_eui);
-      for (const rd of parseRefs(r?.reference_devices_data)) {
-        addRef(refEuiSet, rd?.devEui || rd?.dev_eui || rd?.networkId || rd?.network_id || rd?.referenceDevEui);
-      }
-    }
-    let globalRefRows: any[];
-    let globalRefRegs: any[];
+    let refRegRows: any[];
+    let refItemRows: any[];
+    let refBatchRows: any[];
     try {
-      globalRefRows = await this.queryBatchTransaction(manager, `
-        SELECT bi.reference_dev_eui, bi.reference_devices_data,
-               r.reference_devices_data AS reg_reference_devices_data
-        FROM system_schema.device_test_batch_items bi
-        LEFT JOIN system_schema.device_test_registrations r
-          ON LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', '')) = LOWER(REPLACE(COALESCE(bi.dev_eui, ''), ':', ''))
-        WHERE (bi.batch_id <> $1 OR bi.session_id IS DISTINCT FROM $2)
-          AND (bi.reference_dev_eui IS NOT NULL OR bi.reference_devices_data IS NOT NULL
-               OR r.reference_devices_data IS NOT NULL)
-      `, [batchId, items?.[0]?.session_id || null]);
-      globalRefRegs = await this.queryBatchTransaction(manager, `
-        SELECT dev_eui, reference_devices_data FROM system_schema.device_test_registrations
-        WHERE is_reference = true
+      refRegRows = await this.queryBatchTransaction(manager, `
+        SELECT dev_eui FROM system_schema.device_test_registrations WHERE is_reference = true
+      `);
+      refItemRows = await this.queryBatchTransaction(manager, `
+        SELECT reference_dev_eui, reference_devices_data
+        FROM system_schema.device_test_batch_items
+        WHERE reference_dev_eui IS NOT NULL OR reference_devices_data IS NOT NULL
+      `);
+      refBatchRows = await this.queryBatchTransaction(manager, `
+        SELECT reference_devices FROM system_schema.device_test_batches
+        WHERE reference_devices IS NOT NULL
       `);
     } catch (err: any) {
       this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua: lỗi đọc REF toàn cục (${err?.message})`);
       return [];
     }
-    for (const row of globalRefRows || []) {
+    for (const r of refRegRows || []) addRef(refEuiSet, r?.dev_eui);
+    for (const row of refItemRows || []) {
       addRef(refEuiSet, row?.reference_dev_eui);
-      for (const field of [row?.reference_devices_data, row?.reg_reference_devices_data]) {
-        for (const rd of parseRefs(field)) addRef(refEuiSet, rd?.devEui || rd?.dev_eui || rd?.networkId || rd?.network_id || rd?.referenceDevEui);
+      for (const rd of parseRefs(row?.reference_devices_data)) {
+        addRef(refEuiSet, typeof rd === 'string' ? rd : (rd?.devEui || rd?.dev_eui || rd?.networkId || rd?.network_id || rd?.referenceDevEui));
       }
     }
-    for (const r of globalRefRegs || []) {
-      addRef(refEuiSet, r?.dev_eui);
-      for (const rd of parseRefs(r?.reference_devices_data)) addRef(refEuiSet, rd?.devEui || rd?.dev_eui || rd?.networkId || rd?.network_id || rd?.referenceDevEui);
+    for (const row of refBatchRows || []) {
+      for (const rd of parseRefs(row?.reference_devices)) {
+        addRef(refEuiSet, typeof rd === 'string' ? rd : (rd?.devEui || rd?.dev_eui || rd?.networkId || rd?.network_id || rd?.referenceDevEui));
+      }
     }
 
     // 3. Session RUNNING là nguồn xác thực DUY NHẤT (KHÔNG dựa b.status).
@@ -7077,6 +7072,10 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       }
       const r = matches[0];
       if (r?.is_reference === true || r?.is_reference === 'true' || r?.is_reference === 1) continue;
+      if (!r.network_server_id || !r.application_id) {
+        this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${e}: thiếu network_server_id/application_id`);
+        continue;
+      }
       if (busyRegIds.has(r.id)) continue;
       byEui.set(e, r);
     }
@@ -7126,7 +7125,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
 
   /**
    * Sau khi DB đã commit, gỡ DUT của đúng phiên khỏi đúng ChirpStack.
-   * Fail-closed: mọi kiểm tra lỗi / REF mới / session RUNNING mới / server mơ hồ → bỏ qua.
+   * Fail-closed: mọi kiểm tra lỗi / registration còn hoặc tạo mới / REF / session RUNNING / server sai → bỏ qua.
    * 404 idempotent, không lộ token trong log.
    */
   private async cleanupChirpstackDutDevices(
@@ -7146,8 +7145,8 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       return;
     }
     const server = activeServers[0];
-    if (!server?.api_url || !server?.api_token) {
-      this.logger.warn('[ChirpStack DUT Cleanup] Bỏ qua: active server thiếu api_url/api_token');
+    if (!server?.id || !server?.api_url || !server?.api_token) {
+      this.logger.warn('[ChirpStack DUT Cleanup] Bỏ qua: active server thiếu id/api_url/api_token');
       return;
     }
     const baseUrl = this.normalizeUrl(server.api_url);
@@ -7159,16 +7158,19 @@ export class TestingAdapterController implements OnApplicationBootstrap {
       const eui = String(entry?.devEui || '').replace(/[^0-9a-f]/gi, '').toLowerCase();
       if (!/^[0-9a-f]{16}$/.test(eui)) continue;
       if ((entry.referenceDevEuis || []).includes(eui)) continue;
+      // Bắt buộc active server.id khớp đúng network_server_id của snapshot.
+      if (!entry.networkServerId || String(server.id) !== String(entry.networkServerId)) {
+        this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: active server không khớp network_server_id`);
+        continue;
+      }
       try {
-        // Kiểm tra lại SAU COMMIT: registration mới / trùng / REF / session RUNNING mới → skip.
+        // Kiểm tra lại SAU COMMIT: KHÔNG được còn / tạo mới registration nào cho EUI này.
         const check = await ds.query(`
-          SELECT r.id, r.is_reference, r.network_server_id, r.network_server_url, r.application_id,
-                 r.reference_devices_data, r.reference_dev_eui
-          FROM system_schema.device_test_registrations r
-          WHERE LOWER(REPLACE(COALESCE(r.dev_eui, ''), ':', '')) = $1
+          SELECT id, is_reference FROM system_schema.device_test_registrations
+          WHERE LOWER(REPLACE(COALESCE(dev_eui, ''), ':', '')) = $1
         `, [eui]);
-        if (!Array.isArray(check) || check.length > 1) {
-          this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: registration sau commit không duy nhất`);
+        if (!Array.isArray(check) || check.length > 0) {
+          this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: vẫn còn / có registration mới sau commit`);
           continue;
         }
         const busyAfter = await ds.query(`
@@ -7183,26 +7185,20 @@ export class TestingAdapterController implements OnApplicationBootstrap {
           this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: có session RUNNING sau commit`);
           continue;
         }
-        const existing = check?.[0] || null;
-        // Nếu có registration mới sau commit mà là REF → skip; nếu không còn registration → dùng snapshot.
-        if (existing && (existing.is_reference === true || existing.is_reference === 'true' || existing.is_reference === 1)) {
-          this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: registration là REF sau commit`);
+        // Kiểm lại REF sau commit từ item + batch (KHÔNG đọc cột REF trên registration).
+        const refAfter = await ds.query(`
+          SELECT 1 FROM system_schema.device_test_batch_items
+          WHERE LOWER(REPLACE(COALESCE(reference_dev_eui, ''), ':', '')) = $1
+          LIMIT 1
+        `, [eui]);
+        if (Array.isArray(refAfter) && refAfter.length > 0) {
+          this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: là REF sau commit`);
           continue;
         }
-        const r = existing ? {
-          network_server_id: existing.network_server_id,
-          network_server_url: existing.network_server_url,
-          application_id: existing.application_id,
-        } : {
-          network_server_id: entry.networkServerId,
-          network_server_url: entry.networkServerUrl,
-          application_id: entry.applicationId,
-        };
-        if (entry.networkServerId && String(r.network_server_id) !== String(entry.networkServerId)) continue;
-        if (entry.networkServerUrl && this.normalizeUrl(r.network_server_url) !== this.normalizeUrl(entry.networkServerUrl)) continue;
-        const appId = String(r.application_id || server.application_id || entry.applicationId || '').trim();
+        // Bắt buộc application_id snapshot có thật, và GET ChirpStack phải khớp chính nó.
+        const appId = String(entry.applicationId || '').trim();
         if (!appId) {
-          this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: thiếu applicationId`);
+          this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: thiếu applicationId snapshot`);
           continue;
         }
         const getRes = await fetch(`${baseUrl}/api/devices/${eui}`, { method: 'GET', headers, signal: AbortSignal.timeout(5000) });
@@ -7214,7 +7210,7 @@ export class TestingAdapterController implements OnApplicationBootstrap {
         const devObj: any = await getRes.json().catch(() => ({}));
         const csAppId = String(devObj?.applicationId || '').trim();
         if (!csAppId || csAppId !== appId) {
-          this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: applicationId ChirpStack không khớp registration`);
+          this.logger.warn(`[ChirpStack DUT Cleanup] Bỏ qua ${eui}: applicationId ChirpStack không khớp snapshot`);
           continue;
         }
         const delRes = await fetch(`${baseUrl}/api/devices/${eui}`, { method: 'DELETE', headers, signal: AbortSignal.timeout(5000) });

@@ -27,6 +27,8 @@ async function run() {
   const registrations: any[] = serials.map((sn, i) => ({
     id: `reg-${i + 1}`, serial_number: sn, dev_eui: euis[i], created_by: 'other_user',
     so_number: soNumber, item_code: 'WSLRW-LSV-01-RN', fw_version: '7F0829',
+    network_server_id: 'ns-1', network_server_url: 'https://chirpstack.local', application_id: 'app-itest-001',
+    is_reference: false,
   }));
   // Thiết bị cùng SO/ITEM_CODE nhưng CHƯA test (không có item trong batch này) phải được giữ lại.
   const untestedSerial = 'LRLSV26000399';
@@ -41,6 +43,13 @@ async function run() {
   const ds: any = {
     transaction: async (work: any) => work(ds),
     query: async (sql: string, params: any[] = []) => {
+      if (sql.includes('SELECT r.id, r.dev_eui, r.serial_number, r.is_reference')) {
+        return registrations.filter(r => (params[0] || []).includes(r.dev_eui.toLowerCase()));
+      }
+      if (sql.includes('SELECT dev_eui FROM system_schema.device_test_registrations WHERE is_reference = true')) return [];
+      if (sql.includes('FROM system_schema.device_test_batch_items') && sql.includes('reference_devices_data') && !sql.includes('JOIN')) return [];
+      if (sql.includes('SELECT reference_devices FROM system_schema.device_test_batches')) return [];
+      if (sql.includes("s.status = 'RUNNING'") && sql.includes('s.id <> $1')) return [];
       if (/DELETE\s+FROM\s+system_schema\.device_test_registrations/i.test(sql)) {
         const ids = Array.isArray(params[0]) ? params[0] : [];
         const euiList = Array.isArray(params[1]) ? params[1] : [];

@@ -22,8 +22,7 @@ function newController(ds: any) {
 async function main() {
   console.log('=== CHIRPSTACK DUT CLEANUP GUARDS v3 ===');
   const regDut = { id: 'reg-dut', dev_eui: DUT, serial_number: 'LRLSV26000362', is_reference: false,
-    network_server_id: 'ns-1', network_server_url: 'https://chirpstack.local', application_id: APP,
-    reference_devices_data: JSON.stringify([{ name: 'PPS_REF', devEui: REF1 }, { name: 'RELAY_IN', devEui: REF2 }]) };
+    network_server_id: 'ns-1', network_server_url: 'https://chirpstack.local', application_id: APP };
   const regRef1 = { id: 'reg-ref1', dev_eui: REF1, serial_number: 'PPS_REF_01', is_reference: true, application_id: APP };
   const regRef2 = { id: 'reg-ref2', dev_eui: REF2, serial_number: 'AUX_REF', is_reference: true, application_id: APP };
   const item = { id: 'item-1', batch_id: BATCH, session_id: SESS, device_test_registration_id: null,
@@ -41,7 +40,7 @@ async function main() {
   }
 
   // 2. Fail-closed: lỗi query guard → KHÔNG xóa local, plan=[]
-  for (const frag of ['SELECT r.id, r.dev_eui', 'reg_reference_devices_data', "s.status = 'RUNNING'", 'DELETE FROM system_schema.device_test_registrations']) {
+  for (const frag of ['SELECT r.id, r.dev_eui', 'reference_devices_data\n        FROM system_schema.device_test_batch_items', 'SELECT reference_devices FROM system_schema.device_test_batches', "s.status = 'RUNNING'", 'DELETE FROM system_schema.device_test_registrations']) {
     const m = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [{ ...regDut }, { ...regRef1 }], items: [item], failOn: [frag] });
     const plan = await newController(m.ds)['cleanupCompletedDeviceRegistrations'](m.ds, BATCH, { id: BATCH }, [item], 'user1');
     assert.deepStrictEqual(plan, [], `fail-closed on ${frag}`);
@@ -59,14 +58,26 @@ async function main() {
     console.log('✓ Session RUNNING cùng batch → chặn cả local lẫn remote (không dựa b.status)');
   }
 
-  // 4. EUI DUT trùng REF phụ của session khác đang chạy → chặn
+  // 4. EUI DUT trùng REF phụ của session khác / REF trong batch.reference_devices → chặn
   {
     const m = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [{ ...regDut }, { ...regRef1 }], items: [item],
-      globalRefRows: [{ reference_dev_eui: DUT, reference_devices_data: null, reg_reference_devices_data: null }] });
+      globalRefRows: [{ reference_dev_eui: DUT, reference_devices_data: null }] });
     const plan = await newController(m.ds)['cleanupCompletedDeviceRegistrations'](m.ds, BATCH, { id: BATCH }, [item], 'user1');
-    assert.deepStrictEqual(plan, [], 'DUT là REF phụ của session khác → chặn');
+    assert.deepStrictEqual(plan, [], 'DUT là REF phụ của item khác → chặn');
     assert.strictEqual(m.order.includes('LOCAL_DELETE'), false);
-    console.log('✓ EUI DUT trùng REF phụ session khác → chặn cả local lẫn remote');
+    console.log('✓ EUI DUT trùng REF phụ item khác → chặn cả local lẫn remote');
+  }
+  {
+    const m = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [{ ...regDut }, { ...regRef1 }], items: [item],
+      globalRefBatchRows: [{ reference_devices: [{ devEui: DUT }, { devEui: REF1 }] }] });
+    const plan = await newController(m.ds)['cleanupCompletedDeviceRegistrations'](m.ds, BATCH, { id: BATCH }, [item], 'user1');
+    assert.deepStrictEqual(plan, [], 'DUT nằm trong batch.reference_devices → chặn');
+    assert.strictEqual(m.order.includes('LOCAL_DELETE'), false);
+    const ownItem = { ...item, reference_dev_eui: DUT };
+    const own = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [{ ...regDut }, { ...regRef1 }], items: [ownItem] });
+    const planOwn = await newController(own.ds)['cleanupCompletedDeviceRegistrations'](own.ds, BATCH, { id: BATCH }, [ownItem], 'user1');
+    assert.deepStrictEqual(planOwn, [], 'REF của chính session này → chặn');
+    console.log('✓ REF từ device_test_batches.reference_devices và từ chính session → chặn');
   }
 
   // 5. Registration trùng EUI / chỉ khớp serial khác EUI → KHÔNG xóa
@@ -121,6 +132,20 @@ async function main() {
     console.log('✓ Lỗi mạng/403 → warn không lộ token');
 
     calls.length = 0;
+    const wrongServer = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [regDut, regRef1], items: [item],
+      activeServers: [{ id: 'ns-OTHER', api_url: 'https://chirpstack.local', api_token: TOKEN, application_id: APP }] });
+    await c['cleanupChirpstackDutDevices'](wrongServer.ds, plan);
+    assert.strictEqual(calls.length, 0, 'server.id != network_server_id → skip');
+    console.log('✓ server.id không khớp network_server_id → KHÔNG GET/DELETE');
+
+    calls.length = 0;
+    const regAfter = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [regDut, regRef1], items: [item],
+      postCommitRegistration: [{ id: 'reg-new', is_reference: false }] });
+    await c['cleanupChirpstackDutDevices'](regAfter.ds, plan);
+    assert.strictEqual(calls.length, 0, 'registration còn/tạo mới sau commit → skip');
+    console.log('✓ Sau commit vẫn còn / có registration mới → KHÔNG GET/DELETE');
+
+    calls.length = 0;
     const newSess = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [regDut, regRef1],
       items: [{ ...item, session_status: 'RUNNING' }] });
     (global as any).fetch = async (u: string, o: any) => { calls.push(`${o.method}:${u}`); return { status: 200, ok: true, json: async () => ({ applicationId: APP }) }; };
@@ -128,7 +153,7 @@ async function main() {
     assert.strictEqual(calls.length, 0, 'session RUNNING mới sau commit → skip');
     console.log('✓ Sau commit có session RUNNING mới dùng DUT → KHÔNG GET/DELETE');
 
-    const failCheck = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [regDut, regRef1], items: [item], failOn: ['FROM system_schema.device_test_registrations r'] });
+    const failCheck = makeCleanupMock({ batchId: BATCH, sessionId: SESS, registrations: [regDut, regRef1], items: [item], failOn: ['SELECT id, is_reference FROM system_schema.device_test_registrations'] });
     calls.length = 0;
     await c['cleanupChirpstackDutDevices'](failCheck.ds, plan);
     assert.strictEqual(calls.length, 0, 'lỗi check sau commit → skip');

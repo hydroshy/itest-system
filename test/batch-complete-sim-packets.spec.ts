@@ -10,7 +10,8 @@ async function testCleanupMismatch() {
   const batchId = 'batch-mismatch-01';
   const sessionId = 'sess-mismatch-01';
   const registrations = [
-    { id: 'reg-1', dev_eui: 'AABBCCDDEEFF0011', serial_number: 'SN-DUT-1', created_by: 'other_user', so_number: 'SO/OTHER' },
+    { id: 'reg-1', dev_eui: 'AABBCCDDEEFF0011', serial_number: 'SN-DUT-1', created_by: 'other_user', so_number: 'SO/OTHER',
+      network_server_id: 'ns-1', network_server_url: 'https://chirpstack.local', application_id: 'app-itest-001', is_reference: false },
     { id: 'reg-keep', dev_eui: 'AABBCCDDEEFF0099', serial_number: 'SN-KEEP', created_by: 'bob', so_number: 'SO/KEEP' },
   ];
   const sessions = [{ id: sessionId, batch_id: batchId, created_by: 'alice', status: 'RUNNING', started_at: new Date(Date.now() - 1000) }];
@@ -33,6 +34,10 @@ async function testCleanupMismatch() {
       if (sql.includes('SELECT r.id, r.dev_eui, r.serial_number, r.is_reference')) {
         return registrations.filter(r => (params[0] || []).includes(String(r.dev_eui || '').toLowerCase().replace(/:/g, '')));
       }
+      if (sql.includes('SELECT dev_eui FROM system_schema.device_test_registrations WHERE is_reference = true')) return [];
+      if (sql.includes('FROM system_schema.device_test_batch_items') && sql.includes('reference_devices_data') && !sql.includes('JOIN')) return [];
+      if (sql.includes('SELECT reference_devices FROM system_schema.device_test_batches')) return [];
+      if (sql.includes("s.status = 'RUNNING'") && sql.includes('s.id <> $1')) return [];
       if (sql.includes('device_test_batch_sessions') && !sql.includes('NOT EXISTS')) {
         if (sql.includes('UPDATE ')) return [];
         return sessions;
